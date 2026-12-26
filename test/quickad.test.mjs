@@ -127,9 +127,9 @@ async function runTests() {
 
   console.log("⚡ Running QuickAD v2.0 (Rust WASM + BinaryFuse16) Verification Suite...\n");
 
-  await test("Rust WASM Binary Fuse 16 engine loads >1,000,000 domains cleanly", () => {
+  await test("Rust WASM Binary Fuse 16 engine loads >500,000 domains cleanly", () => {
     assert.equal(fuseMatcher.engine, "rust-wasm-binary-fuse-16");
-    assert.ok(fuseMatcher.domainCount > 1_000_000, `Expected >1M domains, got ${fuseMatcher.domainCount}`);
+    assert.ok(fuseMatcher.domainCount > 500_000, `Expected >500k domains, got ${fuseMatcher.domainCount}`);
   });
 
   await test("Wildcard suffix blocking catches deep subdomains inside Rust WASM", () => {
@@ -257,6 +257,41 @@ async function runTests() {
     const view2 = new DataView(wire2.buffer);
     assert.equal(view2.getUint16(0, false), 0x2002); // Rewritten TXID!
     assert.deepEqual([...wire2.slice(-4)], [93, 184, 216, 34]);
+
+    // Expire L1 TTL into RFC 8767 Stale-While-Revalidate window -> instant HIT-SWR + background refresh!
+    handler._expireL1EntryForTest("fast-site.example:1:1");
+    let bgPromise = null;
+    const mockCtx = {
+      waitUntil(p) {
+        bgPromise = p;
+      },
+    };
+    const r3 = await handler(
+      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("fast-site.example", QTYPE.A, 0x2003),
+      }),
+      {},
+      mockCtx
+    );
+    assert.equal(r3.headers.get("X-QuickAD-Cache"), "HIT-SWR");
+    assert.equal(new DataView(await r3.arrayBuffer()).getUint16(0, false), 0x2003);
+    if (bgPromise) await bgPromise;
+    assert.equal(upstreamCalls, beforeCalls + 2, "Expected SWR to refresh upstream asynchronously");
+  });
+
+  await test("RFC 6761 / RFC 6303 Local LAN & Private Reverse-DNS resolves in 0ms without upstream calls", async () => {
+    const beforeCalls = upstreamCalls;
+    for (const localName of ["macbook.local", "router.home.arpa", "254.1.168.192.in-addr.arpa"]) {
+      const res = await handler(
+        new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
+          method: "POST",
+          body: buildDnsQuery(localName, QTYPE.PTR, 0x7777),
+        })
+      );
+      assert.equal(res.headers.get("X-QuickAD-Status"), "LOCAL-FASTPATH");
+    }
+    assert.equal(upstreamCalls, beforeCalls, "Local LAN queries must never hit upstream");
   });
 
   await test("In-Flight Request Coalescing deduplicates concurrent identical DNS queries", async () => {
@@ -327,21 +362,23 @@ async function runTests() {
     assert.equal(adRes2.headers.get("X-QuickAD-Status"), "BLOCKED");
   });
 
-  await test("Dynamic /apple.mobileconfig, /api/stats telemetry log, and v2.0 Dashboard HTML work", async () => {
+  await test("Dynamic /apple.mobileconfig, /api/stats telemetry log, and Dashboard HTML work", async () => {
     const mcRes = await handler(new Request("https://quickad.quickadmilitar.workers.dev/apple.mobileconfig"));
     assert.equal(mcRes.status, 200);
     const xml = await mcRes.text();
     assert.ok(xml.includes("<string>https://quickad.quickadmilitar.workers.dev/dns-query</string>"));
+    assert.ok(xml.includes("<string>168.192.in-addr.arpa</string>"));
 
     const statsRes = await handler(new Request("https://quickad.quickadmilitar.workers.dev/api/stats"));
     const stats = await statsRes.json();
-    assert.equal(stats.version, "2.0.0");
+    assert.equal(stats.version, "2.1.0");
     assert.ok(stats.recentQueries.length > 0);
     assert.ok(stats.runtime.cacheHitsL1 >= 1);
+    assert.ok(stats.runtime.cacheHitsSwr >= 1);
 
     const htmlRes = await handler(new Request("https://quickad.quickadmilitar.workers.dev/"));
     const html = await htmlRes.text();
-    assert.ok(html.includes("v2.0 Rust + WASM"));
+    assert.ok(html.includes("Rust + WASM"));
   });
 
   await test("decodeName rejects compression pointer infinite loop safely", () => {

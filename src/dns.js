@@ -40,6 +40,38 @@ export function qtypeToName(qtype) {
   return QTYPE_NAMES[qtype] || `TYPE${qtype}`;
 }
 
+const PRIVATE_ARPA_RE =
+  /(?:^|\.)(?:10|127|254\.169|168\.192|(?:1[6-9]|2[0-9]|3[01])\.172)\.in-addr\.arpa$/;
+
+/**
+ * Detect RFC 6761 Special-Use & RFC 6303 Locally-Served DNS Zones
+ * (.local, .lan, .home.arpa, .internal, .localhost, and RFC 1918 reverse PTR)
+ * so QuickAD answers instantly with NXDOMAIN in <0.01ms without upstream latency.
+ * @param {string} qname Normalized lowercase qname
+ * @returns {boolean}
+ */
+export function isLocalOrPrivateZone(qname) {
+  if (!qname || !qname.includes(".")) return true;
+  if (
+    qname.endsWith(".local") ||
+    qname.endsWith(".lan") ||
+    qname.endsWith(".home.arpa") ||
+    qname.endsWith(".internal") ||
+    qname.endsWith(".localhost") ||
+    qname.endsWith(".d.f.ip6.arpa") ||
+    qname.endsWith(".8.e.f.ip6.arpa") ||
+    qname.endsWith(".9.e.f.ip6.arpa") ||
+    qname.endsWith(".a.e.f.ip6.arpa") ||
+    qname.endsWith(".b.e.f.ip6.arpa")
+  ) {
+    return true;
+  }
+  if (qname.endsWith(".in-addr.arpa") && PRIVATE_ARPA_RE.test(qname)) {
+    return true;
+  }
+  return false;
+}
+
 export function base64UrlDecode(str) {
   const normalized = str.replace(/-/g, "+").replace(/_/g, "/");
   const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));

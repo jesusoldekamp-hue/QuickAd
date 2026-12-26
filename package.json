@@ -1,16 +1,18 @@
 {
   "name": "quickad",
-  "version": "2.0.0",
-  "description": "QuickAD v2.0 — #![no_std] Rust -> WebAssembly O(1) Binary Fuse 16 Edge DNS-over-HTTPS Blocker (1.07M+ HaGeZi domains, Edge Cache, CNAME & ECS Privacy Shield).",
+  "version": "2.1.0",
+  "description": "QuickAD v2.1 — #![no_std] Rust -> WebAssembly O(1) Binary Fuse 16 Edge DNS-over-HTTPS Blocker with RFC 8767 Stale-While-Revalidate Cache & ECS Privacy Shield.",
   "type": "module",
   "scripts": {
     "build:wasm": "cargo build --manifest-path rust-engine/Cargo.toml --target wasm32-unknown-unknown --release && cp rust-engine/target/wasm32-unknown-unknown/release/quickad_engine.wasm src/wasm/quickad_engine.wasm",
     "build:lists": "node scripts/build-blocklist.mjs",
     "dev": "wrangler dev",
-    "deploy": "npm run build:lists && wrangler deploy",
+    "deploy": "wrangler deploy",
+    "deploy:fresh": "npm run build:lists && wrangler deploy",
     "local": "node scripts/local-server.mjs",
     "test": "node test/quickad.test.mjs",
-    "bench": "node test/bench.mjs"
+    "bench": "node test/bench.mjs",
+    "audit": "node --expose-gc scripts/audit-baseline.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.177.0"

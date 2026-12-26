@@ -73,6 +73,34 @@ export function generateAppleMobileConfig(origin) {
                 <string>connectivitycheck.gstatic.com</string>
                 <string>msftconnecttest.com</string>
                 <string>local</string>
+                <string>lan</string>
+                <string>home.arpa</string>
+                <string>internal</string>
+                <string>localhost</string>
+                <string>10.in-addr.arpa</string>
+                <string>168.192.in-addr.arpa</string>
+                <string>16.172.in-addr.arpa</string>
+                <string>17.172.in-addr.arpa</string>
+                <string>18.172.in-addr.arpa</string>
+                <string>19.172.in-addr.arpa</string>
+                <string>20.172.in-addr.arpa</string>
+                <string>21.172.in-addr.arpa</string>
+                <string>22.172.in-addr.arpa</string>
+                <string>23.172.in-addr.arpa</string>
+                <string>24.172.in-addr.arpa</string>
+                <string>25.172.in-addr.arpa</string>
+                <string>26.172.in-addr.arpa</string>
+                <string>27.172.in-addr.arpa</string>
+                <string>28.172.in-addr.arpa</string>
+                <string>29.172.in-addr.arpa</string>
+                <string>30.172.in-addr.arpa</string>
+                <string>31.172.in-addr.arpa</string>
+                <string>254.169.in-addr.arpa</string>
+                <string>d.f.ip6.arpa</string>
+                <string>8.e.f.ip6.arpa</string>
+                <string>9.e.f.ip6.arpa</string>
+                <string>a.e.f.ip6.arpa</string>
+                <string>b.e.f.ip6.arpa</string>
               </array>
             </dict>
           </array>

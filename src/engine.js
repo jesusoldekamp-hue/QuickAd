@@ -1,9 +1,9 @@
-// QuickAD v2.0 Core Edge Engine — Staff/Principal Architecture
-// - `#![no_std]` Rust -> WebAssembly O(1) Binary Fuse 16 Filter (1.07M+ HaGeZi domains)
-// - Two-Tier Edge DNS Cache (L1 RAM Micro-LRU + L2 Cloudflare Datacenter Cache API)
-// - In-Flight Request Coalescing (deduplicates concurrent identical upstream queries)
+// QuickAD v2.1 Core Edge Engine — Principal Systems Architecture
+// - `#![no_std]` Rust -> WebAssembly O(1) Binary Fuse 16 Filter
+// - Zero-Allocation Hot Path (cached rule sets, O(1) pre-allocated ring buffer, lazy ISO formatting)
+// - RFC 8767 Stale-While-Revalidate (Serve-Stale) + Two-Tier Edge DNS Cache (L1 RAM + L2 Edge Cache)
+// - In-Flight Request Coalescing + RFC 6761/6303 Local LAN 0ms Fast-Path
 // - Deep CNAME Cloaking Inspection + RFC 7871 EDNS Client-Subnet Privacy Stripping
-// - Privacy-preserving Circular Telemetry Log + 5-Min Pause & Dynamic Allowlist Controls
 
 import { checkDomain, normalizeDomain } from "./hash.js";
 import {
@@ -12,6 +12,7 @@ import {
   buildBlockedResponse,
   buildDnsQuery,
   inspectDnsResponse,
+  isLocalOrPrivateZone,
   parseDnsQuestion,
   qtypeToName,
   rewriteDnsTransactionId,
@@ -20,21 +21,25 @@ import {
 import { generateAppleMobileConfig } from "./mobileconfig.js";
 import { renderDashboardHtml } from "./ui.js";
 
-const L1_CACHE_MAX = 512;
+const L1_CACHE_MAX = 1024;
+const STALE_WINDOW_MS = 30 * 60 * 1000; // 30 min RFC 8767 Serve-Stale window
 const RECENT_LOG_MAX = 40;
 
-function parseCsvSet(csv, baseList = [], dynamicSet = null) {
+function buildRuleSet(csv, baseList, dynamicSet = null) {
   const set = new Set();
-  for (const d of baseList) {
-    const n = normalizeDomain(d);
-    if (n) set.add(n);
+  if (baseList) {
+    for (let i = 0; i < baseList.length; i++) {
+      const n = normalizeDomain(baseList[i]);
+      if (n) set.add(n);
+    }
   }
-  if (dynamicSet) {
+  if (dynamicSet && dynamicSet.size > 0) {
     for (const d of dynamicSet) set.add(d);
   }
-  if (typeof csv === "string" && csv.trim()) {
-    for (const part of csv.split(",")) {
-      const n = normalizeDomain(part);
+  if (typeof csv === "string" && csv.length > 0) {
+    const parts = csv.split(",");
+    for (let i = 0; i < parts.length; i++) {
+      const n = normalizeDomain(parts[i]);
       if (n) set.add(n);
     }
   }
@@ -42,7 +47,7 @@ function parseCsvSet(csv, baseList = [], dynamicSet = null) {
 }
 
 /**
- * Create a QuickAD v2.0 request handler bound to the Rust WASM Binary Fuse 16 matcher.
+ * Create a QuickAD Principal-grade request handler bound to the Rust WASM Binary Fuse 16 matcher.
  * @param {{ fuseMatcher: object, meta: object, fetchImpl?: typeof fetch }} opts
  */
 export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
@@ -51,53 +56,113 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     totalQueries: 0,
     blockedDirect: 0,
     blockedCname: 0,
+    localFastPath: 0,
     allowedQueries: 0,
     cacheHitsL1: 0,
+    cacheHitsSwr: 0,
     cacheHitsL2: 0,
     coalescedHits: 0,
     ecsStripped: 0,
     totalLookupUs: 0,
   };
 
-  // L1 Isolate-level DNS response cache (key -> { wireBytes, ttl, expiresAt })
+  // L1 Isolate-level DNS response cache (key -> { wireBytes, ttl, expiresAt, staleUntil })
   const l1Cache = new Map();
-  // In-flight upstream coalescing map (key -> Promise<{ wireBytes, inspected }>)
+  // Keys currently refreshing asynchronously under RFC 8767 Stale-While-Revalidate
+  const swrRefreshing = new Set();
+  // In-flight upstream coalescing map
   const inflight = new Map();
-  // Dynamic session allowlist & pause timer (zero external KV latency)
+  // Dynamic session allowlist & pause timer
   const dynamicAllowlist = new Set();
+  let dynamicAllowVersion = 0;
   let pausedUntilMs = 0;
-  // Privacy-safe circular query log (no client IPs stored)
-  const recentQueries = [];
 
-  function pushQueryLog(entry) {
-    recentQueries.unshift(entry);
-    if (recentQueries.length > RECENT_LOG_MAX) {
-      recentQueries.length = RECENT_LOG_MAX;
+  // Cached Set instances (rebuilt ONLY on env or dynamicAllowlist change -> 0 allocs/query!)
+  let cachedAllowEnv = null;
+  let cachedAllowVer = -1;
+  let cachedAllowSet = null;
+
+  let cachedBlockEnv = null;
+  let cachedCustomBlockSet = null;
+
+  function getRuleSets(env) {
+    const allowEnv = env.ALLOWLIST || "";
+    if (allowEnv !== cachedAllowEnv || dynamicAllowVersion !== cachedAllowVer) {
+      cachedAllowSet = buildRuleSet(allowEnv, meta.defaultAllowlist || [], dynamicAllowlist);
+      cachedAllowEnv = allowEnv;
+      cachedAllowVer = dynamicAllowVersion;
     }
+    const blockEnv = env.CUSTOM_BLOCKLIST || "";
+    if (blockEnv !== cachedBlockEnv) {
+      cachedCustomBlockSet = buildRuleSet(blockEnv, null, null);
+      cachedBlockEnv = blockEnv;
+    }
+    return { allowSet: cachedAllowSet, customBlockSet: cachedCustomBlockSet };
   }
 
-  function l1Get(key) {
+  // O(1) Pre-allocated Circular Ring Buffer (no Array.unshift shifting, no ISO string alloc on hot path)
+  const ringBuf = new Array(RECENT_LOG_MAX);
+  let ringHead = 0;
+  let ringCount = 0;
+
+  function pushQueryLog(tsMs, domain, qtypeNum, status, rule, lookupUs, totalMs, colo) {
+    ringBuf[ringHead] = {
+      tsMs,
+      domain,
+      qtypeNum,
+      status,
+      rule,
+      lookupUs,
+      totalMs,
+      colo,
+    };
+    ringHead = (ringHead + 1) % RECENT_LOG_MAX;
+    if (ringCount < RECENT_LOG_MAX) ringCount++;
+  }
+
+  function snapshotRecentQueries() {
+    const out = new Array(ringCount);
+    for (let i = 0; i < ringCount; i++) {
+      const idx = (ringHead - 1 - i + RECENT_LOG_MAX) % RECENT_LOG_MAX;
+      const item = ringBuf[idx];
+      out[i] = {
+        ts: new Date(item.tsMs).toISOString(),
+        domain: item.domain,
+        qtype: qtypeToName(item.qtypeNum),
+        status: item.status,
+        rule: item.rule,
+        lookupUs: item.lookupUs,
+        totalMs: item.totalMs,
+        colo: item.colo,
+      };
+    }
+    return out;
+  }
+
+  function l1Lookup(key, nowMs) {
     const hit = l1Cache.get(key);
     if (!hit) return null;
-    if (Date.now() > hit.expiresAt) {
-      l1Cache.delete(key);
-      return null;
+    if (nowMs <= hit.expiresAt) {
+      return { hit, isStale: false };
     }
-    // Refresh LRU order
+    if (nowMs <= hit.staleUntil) {
+      return { hit, isStale: true };
+    }
     l1Cache.delete(key);
-    l1Cache.set(key, hit);
-    return hit;
+    return null;
   }
 
-  function l1Set(key, wireBytes, ttlSec) {
-    if (l1Cache.size >= L1_CACHE_MAX) {
+  function l1Set(key, wireBytes, ttlSec, nowMs = Date.now()) {
+    if (!l1Cache.has(key) && l1Cache.size >= L1_CACHE_MAX) {
       const oldestKey = l1Cache.keys().next().value;
       if (oldestKey !== undefined) l1Cache.delete(oldestKey);
     }
+    const expiresAt = nowMs + ttlSec * 1000;
     l1Cache.set(key, {
       wireBytes,
       ttl: ttlSec,
-      expiresAt: Date.now() + ttlSec * 1000,
+      expiresAt,
+      staleUntil: expiresAt + STALE_WINDOW_MS,
     });
   }
 
@@ -116,8 +181,43 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     return new Uint8Array(await res.arrayBuffer());
   }
 
+  async function revalidateBackground(cacheKey, outboundBytes, upstreamUrl, edgeCacheReq, allowSet, customBlockSet, cnameInspection) {
+    if (swrRefreshing.has(cacheKey)) return;
+    swrRefreshing.add(cacheKey);
+    try {
+      const bytes = await forwardUpstream(outboundBytes, upstreamUrl);
+      const inspected = inspectDnsResponse(bytes);
+      if (cnameInspection && inspected.cnames.length > 0) {
+        for (let i = 0; i < inspected.cnames.length; i++) {
+          if (checkDomain(inspected.cnames[i], fuseMatcher, allowSet, customBlockSet).blocked) {
+            l1Cache.delete(cacheKey);
+            return;
+          }
+        }
+      }
+      if (inspected.rcode === 0 && inspected.answerCount > 0) {
+        l1Set(cacheKey, bytes, inspected.minTtl);
+        if (edgeCacheReq && globalThis.caches?.default) {
+          const cacheResp = new Response(bytes, {
+            headers: {
+              "Content-Type": "application/dns-message",
+              "Cache-Control": `public, max-age=${inspected.minTtl}`,
+              "X-QuickAD-TTL": String(inspected.minTtl),
+            },
+          });
+          await globalThis.caches.default.put(edgeCacheReq, cacheResp).catch(() => {});
+        }
+      }
+    } catch {
+      // Keep stale entry alive during transient upstream blips (RFC 8767 resilience)
+    } finally {
+      swrRefreshing.delete(cacheKey);
+    }
+  }
+
   async function handleDnsQuery(request, url, env, ctx) {
     const reqStart = performance.now();
+    const nowMs = Date.now();
     const upstreamUrl = env.UPSTREAM_DOH || "https://cloudflare-dns.com/dns-query";
     const blockMode = env.BLOCK_MODE === "nxdomain" ? "nxdomain" : "zero_ip";
     const cnameInspection = env.CNAME_INSPECTION !== "false";
@@ -153,9 +253,25 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     }
 
     metrics.totalQueries++;
-    const isPaused = Date.now() < pausedUntilMs;
-    const allowSet = parseCsvSet(env.ALLOWLIST, meta.defaultAllowlist || [], dynamicAllowlist);
-    const customBlockSet = parseCsvSet(env.CUSTOM_BLOCKLIST);
+
+    // 0. RFC 6761 / RFC 6303 Local & Private Reverse-DNS 0ms Fast-Path
+    // Prevents local Finder/AirDrop/printer/LAN queries from ever waiting on upstream round-trips.
+    if (isLocalOrPrivateZone(question.qname)) {
+      metrics.localFastPath++;
+      const nxPacket = buildBlockedResponse(queryBytes, question, "nxdomain");
+      return new Response(nxPacket, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/dns-message",
+          "Cache-Control": "max-age=300",
+          "X-QuickAD-Engine": "Rust-WASM-BinaryFuse16",
+          "X-QuickAD-Status": "LOCAL-FASTPATH",
+        },
+      });
+    }
+
+    const isPaused = nowMs < pausedUntilMs;
+    const { allowSet, customBlockSet } = getRuleSets(env);
 
     // 1. Sub-microsecond Rust -> WebAssembly O(1) Binary Fuse 16 check
     const t0 = performance.now();
@@ -168,16 +284,16 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     if (direct.blocked) {
       metrics.blockedDirect++;
       const blockedPacket = buildBlockedResponse(queryBytes, question, blockMode);
-      pushQueryLog({
-        ts: new Date().toISOString(),
-        domain: question.qname,
-        qtype: qtypeToName(question.qtype),
-        status: "BLOCKED",
-        rule: direct.matchedRule,
+      pushQueryLog(
+        nowMs,
+        question.qname,
+        question.qtype,
+        "BLOCKED",
+        direct.matchedRule,
         lookupUs,
-        totalMs: Number((performance.now() - reqStart).toFixed(2)),
-        colo,
-      });
+        Number((performance.now() - reqStart).toFixed(2)),
+        colo
+      );
       return new Response(blockedPacket, {
         status: 200,
         headers: {
@@ -192,65 +308,112 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     }
 
     const cacheKey = `${question.qname}:${question.qtype}:${question.qclass}`;
-    const edgeCacheReq =
-      useEdgeCache && globalThis.caches?.default
-        ? new Request(
-            `https://cache.quickad.internal/dns/${encodeURIComponent(question.qname)}/${question.qtype}/${question.qclass}`
-          )
-        : null;
+    const hasEdgeCacheApi = Boolean(useEdgeCache && globalThis.caches?.default);
+    let edgeCacheReq = null;
+    const getEdgeCacheReq = () => {
+      if (!edgeCacheReq && hasEdgeCacheApi) {
+        edgeCacheReq = new Request(
+          `https://cache.quickad.internal/dns/${encodeURIComponent(question.qname)}/${question.qtype}/${question.qclass}`
+        );
+      }
+      return edgeCacheReq;
+    };
 
-    // 2. Tier-1 L1 RAM Cache (< 0.02ms)
+    // 2. Tier-1 L1 RAM Cache + RFC 8767 Stale-While-Revalidate (< 0.015ms, ZERO wait on expired TTL!)
     if (useEdgeCache && !isPaused) {
-      const l1Hit = l1Get(cacheKey);
-      if (l1Hit) {
-        metrics.cacheHitsL1++;
+      const l1Result = l1Lookup(cacheKey, nowMs);
+      if (l1Result) {
+        const { hit, isStale } = l1Result;
+        const packet = rewriteDnsTransactionId(hit.wireBytes, question.id);
+
+        if (!isStale) {
+          metrics.cacheHitsL1++;
+          metrics.allowedQueries++;
+          const remainingTtl = Math.max(5, Math.floor((hit.expiresAt - nowMs) / 1000));
+          pushQueryLog(
+            nowMs,
+            question.qname,
+            question.qtype,
+            "CACHED-L1",
+            null,
+            lookupUs,
+            Number((performance.now() - reqStart).toFixed(2)),
+            colo
+          );
+          return new Response(packet, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/dns-message",
+              "Cache-Control": `max-age=${remainingTtl}`,
+              "X-QuickAD-Engine": "Rust-WASM-BinaryFuse16",
+              "X-QuickAD-Status": "ALLOWED",
+              "X-QuickAD-Cache": "HIT-L1",
+              "X-QuickAD-Lookup-Us": String(lookupUs),
+            },
+          });
+        }
+
+        // RFC 8767 Stale-While-Revalidate: return immediately in 0.015ms & refresh in background!
+        metrics.cacheHitsSwr++;
         metrics.allowedQueries++;
-        const packet = rewriteDnsTransactionId(l1Hit.wireBytes, question.id);
-        const remainingTtl = Math.max(5, Math.floor((l1Hit.expiresAt - Date.now()) / 1000));
-        pushQueryLog({
-          ts: new Date().toISOString(),
-          domain: question.qname,
-          qtype: qtypeToName(question.qtype),
-          status: "CACHED-L1",
-          rule: null,
+        const outboundForSwr = stripEcs ? stripEdnsClientSubnet(queryBytes, question) : queryBytes;
+        const bgPromise = revalidateBackground(
+          cacheKey,
+          outboundForSwr,
+          upstreamUrl,
+          getEdgeCacheReq(),
+          allowSet,
+          customBlockSet,
+          cnameInspection && direct.reason !== "allowlist"
+        );
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(bgPromise);
+        }
+
+        pushQueryLog(
+          nowMs,
+          question.qname,
+          question.qtype,
+          "CACHED-SWR",
+          null,
           lookupUs,
-          totalMs: Number((performance.now() - reqStart).toFixed(2)),
-          colo,
-        });
+          Number((performance.now() - reqStart).toFixed(2)),
+          colo
+        );
         return new Response(packet, {
           status: 200,
           headers: {
             "Content-Type": "application/dns-message",
-            "Cache-Control": `max-age=${remainingTtl}`,
+            "Cache-Control": "max-age=30",
             "X-QuickAD-Engine": "Rust-WASM-BinaryFuse16",
             "X-QuickAD-Status": "ALLOWED",
-            "X-QuickAD-Cache": "HIT-L1",
+            "X-QuickAD-Cache": "HIT-SWR",
             "X-QuickAD-Lookup-Us": String(lookupUs),
           },
         });
       }
 
       // 3. Tier-2 Cloudflare Datacenter Cache API (< 1-2ms)
-      if (edgeCacheReq) {
+      if (hasEdgeCacheApi) {
         try {
-          const l2Res = await globalThis.caches.default.match(edgeCacheReq);
+          const l2Res = await globalThis.caches.default.match(getEdgeCacheReq());
           if (l2Res) {
             const rawCached = new Uint8Array(await l2Res.arrayBuffer());
             const ttlHeader = Number(l2Res.headers.get("X-QuickAD-TTL") || 60);
-            l1Set(cacheKey, rawCached, ttlHeader);
+            l1Set(cacheKey, rawCached, ttlHeader, nowMs);
             metrics.cacheHitsL2++;
             metrics.allowedQueries++;
             const packet = rewriteDnsTransactionId(rawCached, question.id);
-            pushQueryLog({
-              ts: new Date().toISOString(),
-              domain: question.qname,
-              qtype: qtypeToName(question.qtype),
-              status: "CACHED-EDGE",
-              rule: null,
+            pushQueryLog(
+              nowMs,
+              question.qname,
+              question.qtype,
+              "CACHED-EDGE",
+              null,
               lookupUs,
-              totalMs: Number((performance.now() - reqStart).toFixed(2)),
-              colo,
-            });
+              Number((performance.now() - reqStart).toFixed(2)),
+              colo
+            );
             return new Response(packet, {
               status: 200,
               headers: {
@@ -264,7 +427,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
             });
           }
         } catch {
-          // Cache API unavailable in custom environment; fall through cleanly
+          // Fall through cleanly if Cache API is unavailable
         }
       }
     }
@@ -308,21 +471,22 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
 
     // 6. Deep CNAME Cloaking Inspection (verified inside Rust WASM Binary Fuse 16)
     if (!isPaused && cnameInspection && direct.reason !== "allowlist" && inspected.cnames.length > 0) {
-      for (const cnameTarget of inspected.cnames) {
+      for (let i = 0; i < inspected.cnames.length; i++) {
+        const cnameTarget = inspected.cnames[i];
         const cnameCheck = checkDomain(cnameTarget, fuseMatcher, allowSet, customBlockSet);
         if (cnameCheck.blocked) {
           metrics.blockedCname++;
           const blockedPacket = buildBlockedResponse(queryBytes, question, blockMode);
-          pushQueryLog({
-            ts: new Date().toISOString(),
-            domain: question.qname,
-            qtype: qtypeToName(question.qtype),
-            status: "BLOCKED-CNAME",
-            rule: `${cnameTarget} (${cnameCheck.matchedRule})`,
+          pushQueryLog(
+            nowMs,
+            question.qname,
+            question.qtype,
+            "BLOCKED-CNAME",
+            `${cnameTarget} (${cnameCheck.matchedRule})`,
             lookupUs,
-            totalMs: Number((performance.now() - reqStart).toFixed(2)),
-            colo,
-          });
+            Number((performance.now() - reqStart).toFixed(2)),
+            colo
+          );
           return new Response(blockedPacket, {
             status: 200,
             headers: {
@@ -341,8 +505,8 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
 
     // 7. Store verified clean response in L1 RAM Cache & L2 Cloudflare Edge Cache (0ms non-blocking)
     if (useEdgeCache && !isPaused && inspected.rcode === 0 && inspected.answerCount > 0) {
-      l1Set(cacheKey, upstreamBytes, inspected.minTtl);
-      if (edgeCacheReq) {
+      l1Set(cacheKey, upstreamBytes, inspected.minTtl, nowMs);
+      if (hasEdgeCacheApi) {
         const cacheResp = new Response(upstreamBytes, {
           headers: {
             "Content-Type": "application/dns-message",
@@ -350,7 +514,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
             "X-QuickAD-TTL": String(inspected.minTtl),
           },
         });
-        const putPromise = globalThis.caches.default.put(edgeCacheReq, cacheResp).catch(() => {});
+        const putPromise = globalThis.caches.default.put(getEdgeCacheReq(), cacheResp).catch(() => {});
         if (ctx && typeof ctx.waitUntil === "function") {
           ctx.waitUntil(putPromise);
         }
@@ -359,16 +523,16 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
 
     metrics.allowedQueries++;
     const finalPacket = rewriteDnsTransactionId(upstreamBytes, question.id);
-    pushQueryLog({
-      ts: new Date().toISOString(),
-      domain: question.qname,
-      qtype: qtypeToName(question.qtype),
-      status: isPaused ? "PAUSED-ALLOW" : "ALLOWED",
-      rule: null,
+    pushQueryLog(
+      nowMs,
+      question.qname,
+      question.qtype,
+      isPaused ? "PAUSED-ALLOW" : "ALLOWED",
+      null,
       lookupUs,
-      totalMs: Number((performance.now() - reqStart).toFixed(2)),
-      colo,
-    });
+      Number((performance.now() - reqStart).toFixed(2)),
+      colo
+    );
 
     return new Response(finalPacket, {
       status: 200,
@@ -391,8 +555,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
       return Response.json({ error: "Missing ?domain= parameter" }, { status: 400 });
     }
 
-    const allowSet = parseCsvSet(env.ALLOWLIST, meta.defaultAllowlist || [], dynamicAllowlist);
-    const customBlockSet = parseCsvSet(env.CUSTOM_BLOCKLIST);
+    const { allowSet, customBlockSet } = getRuleSets(env);
     const upstreamUrl = env.UPSTREAM_DOH || "https://cloudflare-dns.com/dns-query";
 
     const t0 = performance.now();
@@ -446,7 +609,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
 
   function handleApiStats(request) {
     const totalBlocked = metrics.blockedDirect + metrics.blockedCname;
-    const totalCacheHits = metrics.cacheHitsL1 + metrics.cacheHitsL2;
+    const totalCacheHits = metrics.cacheHitsL1 + metrics.cacheHitsSwr + metrics.cacheHitsL2;
     const avgLookupUs =
       metrics.totalQueries > 0
         ? Number((metrics.totalLookupUs / metrics.totalQueries).toFixed(2))
@@ -460,7 +623,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     return Response.json(
       {
         service: "QuickAD",
-        version: "2.0.0",
+        version: "2.1.0",
         engine: fuseMatcher.engine,
         edgeColo: request.cf?.colo || "LOCAL",
         country: request.cf?.country || "MX",
@@ -476,7 +639,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
           blockRatePct,
           avgLookupUs,
         },
-        recentQueries,
+        recentQueries: snapshotRecentQueries(),
       },
       { headers: { "Cache-Control": "no-store" } }
     );
@@ -508,9 +671,14 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
       pausedUntilMs = 0;
     } else if (action === "allow" && body.domain) {
       const d = normalizeDomain(body.domain);
-      if (d && d.includes(".")) dynamicAllowlist.add(d);
+      if (d && d.includes(".")) {
+        dynamicAllowlist.add(d);
+        dynamicAllowVersion++;
+      }
     } else if (action === "unallow" && body.domain) {
-      dynamicAllowlist.delete(normalizeDomain(body.domain));
+      if (dynamicAllowlist.delete(normalizeDomain(body.domain))) {
+        dynamicAllowVersion++;
+      }
     } else if (action === "flush_cache") {
       l1Cache.clear();
     } else {
@@ -526,7 +694,13 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     });
   }
 
-  return async function handleRequest(request, env = {}, ctx = null) {
+  // Expose internal cache aging hook for deterministic unit tests of RFC 8767 SWR
+  handleRequest._expireL1EntryForTest = (key) => {
+    const hit = l1Cache.get(key);
+    if (hit) hit.expiresAt = Date.now() - 1000;
+  };
+
+  async function handleRequest(request, env = {}, ctx = null) {
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -562,7 +736,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
       return Response.json({
         ok: true,
         service: "QuickAD",
-        version: "2.0.0",
+        version: "2.1.0",
         engine: fuseMatcher.engine,
         domains: meta.domainCount || fuseMatcher.domainCount,
         colo: request.cf?.colo || "LOCAL",
@@ -586,5 +760,7 @@ export function createQuickADHandler({ fuseMatcher, meta, fetchImpl = fetch }) {
     }
 
     return new Response("Not Found", { status: 404 });
-  };
+  }
+
+  return handleRequest;
 }

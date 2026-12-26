@@ -1,7 +1,7 @@
 {
   "name": "QuickAD",
-  "version": "2.0.0",
-  "profile": "HaGeZi Multi PRO (Full) + Threat Intelligence Feeds (Full)",
+  "version": "2.1.0",
+  "profile": "HaGeZi Multi PRO (Full) + OISD Big + HaGeZi TIF (Medium)",
   "sources": [
     {
       "id": "hagezi-pro-full",
@@ -10,10 +10,16 @@
       "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt"
     },
     {
-      "id": "hagezi-tif-full",
-      "name": "HaGeZi Threat Intelligence Feeds (Full)",
-      "description": "Full 860k+ active malware, phishing, C2 botnets, ransomware & cryptojacking threat feeds",
-      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif-onlydomains.txt"
+      "id": "oisd-big",
+      "name": "OISD Big (Wildcard)",
+      "description": "Industry-standard zero-false-positive ad, tracker, telemetry & malvertising wildcard feed",
+      "url": "https://big.oisd.nl/domainswild2"
+    },
+    {
+      "id": "hagezi-tif-medium",
+      "name": "HaGeZi Threat Intelligence Feeds (Medium)",
+      "description": "Active malware, phishing, C2 botnets, ransomware & cryptojacking threat feeds",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt"
     }
   ],
   "customAllowlist": [
