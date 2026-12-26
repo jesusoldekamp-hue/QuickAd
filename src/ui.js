@@ -1,589 +1,283 @@
-// QuickAD v2.0 Edge Control Panel UI (Rust WASM + Binary Fuse 16 + Live Telemetry)
+// QuickAD v3.0 — Editorial UI Templates (Resolver Status + Separated Authenticated Admin Panel)
+// Clean typography, generous white space, zero pill badges, zero card-grid clutter, zero public history.
 
 function esc(str) {
-  return String(str)
+  return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 }
 
-export function renderDashboardHtml({ origin, colo, meta }) {
-  const dohUrl = `${origin.replace(/\/+$/, "")}/dns-query`;
-  const mobileConfigUrl = `${origin.replace(/\/+$/, "")}/apple.mobileconfig`;
-  const domainsFormatted = (meta.domainCount || 0).toLocaleString("en-US");
-  const builtDate = meta.builtAt ? meta.builtAt.slice(0, 10) : "now";
+const BASE_STYLES = `
+  :root {
+    --paper: #ffffff;
+    --ink: #111827;
+    --ink-soft: #374151;
+    --rule: #d1d5db;
+    --rule-strong: #111827;
+    --surface: #f9fafb;
+    --accent: #0f4c81;
+    --danger: #991b1b;
+    --ok: #065f46;
+    --warn: #92400e;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-size: 16px;
+    line-height: 1.6;
+  }
+
+  main {
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 40px 24px 72px;
+  }
+
+  header {
+    padding-bottom: 24px;
+    border-bottom: 2px solid var(--rule-strong);
+    margin-bottom: 32px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 16px;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+
+  h2 {
+    margin: 0 0 12px;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  p {
+    margin: 0 0 16px;
+    color: var(--ink-soft);
+    font-size: 16px;
+  }
+
+  section {
+    padding: 24px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  section:last-of-type {
+    border-bottom: none;
+  }
+
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 15px;
+  }
+
+  .endpoint {
+    display: block;
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    padding: 12px 16px;
+    margin: 12px 0 16px;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+  }
+
+  .btn {
+    cursor: pointer;
+    font-size: 15px;
+    font-weight: 600;
+    padding: 10px 18px;
+    border: 1px solid var(--rule-strong);
+    background: var(--paper);
+    color: var(--ink);
+    text-decoration: none;
+    display: inline-block;
+    border-radius: 2px;
+  }
+
+  .btn-primary {
+    background: var(--ink);
+    color: var(--paper);
+    border-color: var(--ink);
+  }
+
+  .btn-warn {
+    border-color: var(--warn);
+    color: var(--warn);
+  }
+
+  .btn-danger {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .btn:focus-visible, input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  input[type="text"], input[type="password"] {
+    flex: 1 1 280px;
+    font-size: 16px;
+    padding: 10px 14px;
+    border: 1px solid var(--rule-strong);
+    background: var(--paper);
+    color: var(--ink);
+    border-radius: 2px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 8px;
+    font-size: 15px;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 10px 8px;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  th {
+    font-weight: 600;
+    color: var(--ink-soft);
+    width: 44%;
+  }
+
+  td {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .notice {
+    margin-top: 16px;
+    padding: 14px 16px;
+    border-left: 4px solid var(--rule-strong);
+    background: var(--surface);
+    font-size: 15px;
+  }
+
+  .notice-ok { border-left-color: var(--ok); }
+  .notice-danger { border-left-color: var(--danger); }
+  .notice-warn { border-left-color: var(--warn); }
+
+  ol {
+    margin: 8px 0 0;
+    padding-left: 22px;
+    font-size: 15px;
+  }
+
+  li {
+    margin-bottom: 8px;
+  }
+
+  .allow-list {
+    list-style: none;
+    padding: 0;
+    margin: 12px 0 0;
+  }
+
+  .allow-list li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  footer {
+    margin-top: 40px;
+    padding-top: 16px;
+    border-top: 1px solid var(--rule);
+    font-size: 14px;
+    color: var(--ink-soft);
+  }
+`;
+
+/**
+ * Minimal read-only public status page for the DNS Resolver Worker (`quickad`).
+ * Contains ZERO query history and ZERO administrative controls.
+ */
+export function renderResolverStatusHtml({ origin, adminUrl, colo, meta }) {
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  const dohUrl = `${cleanOrigin}/dns-query`;
+  const mobileConfigUrl = `${cleanOrigin}/apple.mobileconfig`;
+  const domainsFormatted = (meta.domainCount || 0).toLocaleString("es-MX");
+  const effectiveFormatted = (meta.effectiveRuleCount || meta.domainCount || 0).toLocaleString("es-MX");
+  const builtDate = meta.builtAt ? meta.builtAt.slice(0, 10) : "reciente";
 
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="dark light" />
-  <title>QuickAD v2.0 — Rust WASM Edge DNS Blocker</title>
-  <style>
-    :root {
-      color-scheme: dark light;
-      --bg-dark: #060a11;
-      --bg-light: #f6f8fb;
-      --surface-dark: #0d1421;
-      --surface-light: #ffffff;
-      --surface-2-dark: #131d30;
-      --surface-2-light: #eef2f7;
-      --border-dark: #21304b;
-      --border-light: #d6dfeb;
-      --text-dark: #edf2ff;
-      --text-light: #0f172a;
-      --muted-dark: #8ea0bd;
-      --muted-light: #475569;
-      --accent-dark: #22d3ee;
-      --accent-light: #0284c7;
-      --ok-dark: #34d399;
-      --ok-light: #059669;
-      --warn-dark: #fbbf24;
-      --warn-light: #d97706;
-      --danger-dark: #fb7185;
-      --danger-light: #e11d48;
-
-      --bg: var(--bg-dark);
-      --surface: var(--surface-dark);
-      --surface-2: var(--surface-2-dark);
-      --border: var(--border-dark);
-      --text: var(--text-dark);
-      --muted: var(--muted-dark);
-      --accent: var(--accent-dark);
-      --ok: var(--ok-dark);
-      --warn: var(--warn-dark);
-      --danger: var(--danger-dark);
-
-      @media (prefers-color-scheme: light) {
-        --bg: var(--bg-light);
-        --surface: var(--surface-light);
-        --surface-2: var(--surface-2-light);
-        --border: var(--border-light);
-        --text: var(--text-light);
-        --muted: var(--muted-light);
-        --accent: var(--accent-light);
-        --ok: var(--ok-light);
-        --warn: var(--warn-light);
-        --danger: var(--danger-light);
-      }
-
-      @supports (color: light-dark(white, black)) {
-        --bg: light-dark(var(--bg-light), var(--bg-dark));
-        --surface: light-dark(var(--surface-light), var(--surface-dark));
-        --surface-2: light-dark(var(--surface-2-light), var(--surface-2-dark));
-        --border: light-dark(var(--border-light), var(--border-dark));
-        --text: light-dark(var(--text-light), var(--text-dark));
-        --muted: light-dark(var(--muted-light), var(--muted-dark));
-        --accent: light-dark(var(--accent-light), var(--accent-dark));
-        --ok: light-dark(var(--ok-light), var(--ok-dark));
-        --warn: light-dark(var(--warn-light), var(--warn-dark));
-        --danger: light-dark(var(--danger-light), var(--danger-dark));
-      }
-
-      accent-color: var(--accent);
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-
-    * { box-sizing: border-box; }
-
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.55;
-      min-height: 100dvh;
-    }
-
-    .wrap {
-      max-width: 1020px;
-      margin: 0 auto;
-      padding: 2rem 1.25rem 4rem;
-    }
-
-    header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 1rem;
-      margin-bottom: 1.6rem;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 0.8rem;
-    }
-
-    .logo {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, var(--accent), #6366f1);
-      display: grid;
-      place-items: center;
-      font-weight: 800;
-      color: #03121a;
-      font-size: 1.1rem;
-      letter-spacing: -0.04em;
-    }
-
-    h1 {
-      margin: 0;
-      font-size: 1.45rem;
-      letter-spacing: -0.02em;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-    }
-
-    .v-tag {
-      font-size: 0.72rem;
-      padding: 0.15rem 0.5rem;
-      border-radius: 6px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      color: var(--accent);
-      font-weight: 700;
-    }
-
-    .subtitle {
-      margin: 0;
-      font-size: 0.86rem;
-      color: var(--muted);
-    }
-
-    .header-actions {
-      display: flex;
-      align-items: center;
-      gap: 0.55rem;
-      flex-wrap: wrap;
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.45rem;
-      font-size: 0.8rem;
-      font-weight: 600;
-      padding: 0.38rem 0.75rem;
-      border-radius: 999px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-    }
-
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--ok);
-    }
-
-    .dot.paused { background: var(--warn); }
-
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
-      gap: 0.85rem;
-      margin-bottom: 1.35rem;
-    }
-
-    .stat {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 0.95rem 1.1rem;
-    }
-
-    .stat-label {
-      font-size: 0.73rem;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-    }
-
-    .stat-val {
-      font-size: 1.35rem;
-      font-weight: 700;
-      margin-top: 0.2rem;
-      font-variant-numeric: tabular-nums;
-    }
-
-    .stat-sub {
-      font-size: 0.77rem;
-      color: var(--muted);
-      margin-top: 0.15rem;
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 1.3rem;
-      margin-bottom: 1.15rem;
-    }
-
-    .card-head {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      margin-bottom: 0.75rem;
-    }
-
-    .card h2 {
-      margin: 0 0 0.25rem;
-      font-size: 1.06rem;
-    }
-
-    .card p {
-      margin: 0 0 0.95rem;
-      color: var(--muted);
-      font-size: 0.88rem;
-    }
-
-    .doh-bar, .tester-form {
-      display: flex;
-      gap: 0.5rem;
-      flex-wrap: wrap;
-    }
-
-    code, pre {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-
-    .endpoint {
-      flex: 1 1 280px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 0.65rem 0.9rem;
-      font-size: 0.88rem;
-      overflow-x: auto;
-      white-space: nowrap;
-    }
-
-    .btn {
-      cursor: pointer;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--text);
-      font-weight: 600;
-      font-size: 0.85rem;
-      padding: 0.6rem 0.95rem;
-      border-radius: 10px;
-      text-decoration: none;
-      display: inline-flex;
-      align-items: center;
-      gap: 0.4rem;
-    }
-
-    .btn-primary {
-      background: var(--accent);
-      color: #04131c;
-      border-color: transparent;
-    }
-
-    .btn-warn {
-      border-color: var(--warn);
-      color: var(--warn);
-    }
-
-    .btn:focus-visible, input:focus-visible, [role="tab"]:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
-    }
-
-    input[type="text"] {
-      flex: 1 1 230px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      color: var(--text);
-      border-radius: 10px;
-      padding: 0.62rem 0.9rem;
-      font-size: 0.9rem;
-    }
-
-    .quick-pills {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.45rem;
-      margin-top: 0.7rem;
-    }
-
-    .pill {
-      font-size: 0.77rem;
-      padding: 0.24rem 0.65rem;
-      border-radius: 999px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      color: var(--muted);
-      cursor: pointer;
-    }
-
-    .pill:hover {
-      color: var(--text);
-      border-color: var(--accent);
-    }
-
-    .result-box {
-      margin-top: 0.85rem;
-      padding: 0.85rem 1rem;
-      border-radius: 10px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      font-size: 0.87rem;
-      display: none;
-    }
-
-    .result-box.visible { display: block; }
-    .result-blocked { border-color: var(--danger); }
-    .result-allowed { border-color: var(--ok); }
-
-    .log-table-wrap {
-      overflow-x: auto;
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.83rem;
-    }
-
-    th, td {
-      text-align: left;
-      padding: 0.5rem 0.6rem;
-      border-bottom: 1px solid var(--border);
-      white-space: nowrap;
-    }
-
-    th {
-      color: var(--muted);
-      font-weight: 600;
-      font-size: 0.75rem;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-
-    .tag-blocked { color: var(--danger); font-weight: 700; }
-    .tag-cached { color: var(--accent); font-weight: 700; }
-    .tag-allowed { color: var(--ok); font-weight: 600; }
-
-    .tablist {
-      display: flex;
-      overflow-x: auto;
-      gap: 0.25rem;
-      border-bottom: 1px solid var(--border);
-      margin-bottom: 0.25rem;
-    }
-
-    .tablist [role="tab"] {
-      position: relative;
-      flex: none;
-      background: transparent;
-      border: 0;
-      color: var(--muted);
-      font-weight: 600;
-      font-size: 0.9rem;
-      padding: 0.65rem 1rem;
-      cursor: pointer;
-    }
-
-    .tablist [role="tab"][aria-selected="true"] {
-      color: var(--accent);
-    }
-
-    .tablist [role="tab"][aria-selected="true"]::after {
-      content: "";
-      position: absolute;
-      inset: auto 0 0;
-      border-block-end: 3px solid var(--accent);
-    }
-
-    .panel-inner { padding-top: 0.9rem; }
-
-    pre {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 0.85rem 1rem;
-      overflow-x: auto;
-      font-size: 0.82rem;
-      margin: 0.65rem 0 0;
-    }
-
-    ol {
-      padding-left: 1.25rem;
-      margin: 0.5rem 0 0;
-      font-size: 0.91rem;
-    }
-
-    li { margin-bottom: 0.45rem; }
-
-    footer {
-      text-align: center;
-      color: var(--muted);
-      font-size: 0.8rem;
-      margin-top: 2rem;
-    }
-  </style>
+  <title>QuickAD — Resolver DNS-over-HTTPS</title>
+  <style>${BASE_STYLES}</style>
 </head>
 <body>
-  <main class="wrap">
+  <main>
     <header>
-      <div class="brand">
-        <div class="logo" aria-hidden="true">QA</div>
-        <div>
-          <h1>QuickAD <span class="v-tag">v2.0 Rust + WASM</span></h1>
-          <p class="subtitle">O(1) Binary Fuse 16 · Edge DNS Cache (&lt;1 ms) · CNAME &amp; ECS Privacy Shield</p>
-        </div>
+      <div>
+        <h1>QuickAD v3.0 — Resolver DNS</h1>
+        <p style="margin:4px 0 0">DNS-over-HTTPS cifrado (RFC 8484) · Nodo activo: <strong>${esc(colo)}</strong></p>
       </div>
-      <div class="header-actions">
-        <button class="btn btn-warn" type="button" id="pause-btn">Pausar 5 min</button>
-        <div class="badge" aria-live="polite">
-          <span class="dot" id="status-dot" aria-hidden="true"></span>
-          <span id="status-text">Edge: <strong>${esc(colo)}</strong> · Activo</span>
-        </div>
-      </div>
+      ${adminUrl ? `<a class="btn" href="${esc(adminUrl)}">Panel administrativo</a>` : ""}
     </header>
 
-    <section class="grid" aria-label="Métricas de ingeniería">
-      <div class="stat">
-        <div class="stat-label">Dominios Protegidos</div>
-        <div class="stat-val">${esc(domainsFormatted)}</div>
-        <div class="stat-sub">HaGeZi PRO + TIF Full</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Motor Rust → WASM</div>
-        <div class="stat-val">${esc(meta.binaryMB || 2.3)} MB</div>
-        <div class="stat-sub">BinaryFuse16 · ${esc(meta.bitsPerRule || 18)} bits/regla</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Complejidad O(1)</div>
-        <div class="stat-val" id="stat-latency">~0.3 µs</div>
-        <div class="stat-sub">3 lecturas L1 · Cero lag</div>
-      </div>
-      <div class="stat">
-        <div class="stat-label">Consultas / Cache</div>
-        <div class="stat-val" id="stat-queries">0 / 0</div>
-        <div class="stat-sub" id="stat-blocked">0 bloqueadas · Edge Cache ON</div>
+    <section>
+      <h2>Endpoint DNS-over-HTTPS</h2>
+      <p>Este servidor atiende únicamente resolución DNS cifrada sin historial público ni controles administrativos expuestos.</p>
+      <code class="endpoint" id="doh-endpoint">${esc(dohUrl)}</code>
+      <div class="row">
+        <a class="btn btn-primary" href="${esc(mobileConfigUrl)}">Descargar perfil para Mac y iPhone</a>
+        <button class="btn" type="button" id="copy-btn">Copiar URL DoH</button>
       </div>
     </section>
 
-    <section class="card">
-      <h2>Tu Endpoint DNS-over-HTTPS (RFC 8484 + HTTP/3 QUIC)</h2>
-      <p>Cero VPN: tus videos, juegos y descargas van al 100% de tu fibra, y las consultas repetidas responden en &lt;1 ms desde Edge Cache.</p>
-      <div class="doh-bar">
-        <code class="endpoint" id="doh-endpoint">${esc(dohUrl)}</code>
-        <button class="btn" type="button" id="copy-btn">Copiar URL</button>
-        <a class="btn btn-primary" href="${esc(mobileConfigUrl)}">Instalar en MacBook / iPhone</a>
-      </div>
+    <section>
+      <h2>Arquitectura activa</h2>
+      <table>
+        <tbody>
+          <tr><th>Reglas protegidas</th><td>${esc(domainsFormatted)} dominios (${esc(effectiveFormatted)} reglas mínimas)</td></tr>
+          <tr><th>Motor de filtrado</th><td>Etapa 1: Rust WASM BinaryFuse16 · Etapa 2: verificación exacta QADX (0% falsos positivos)</td></tr>
+          <tr><th>Privacidad</th><td>Sin historial de dominios consultados · EDNS Client-Subnet (RFC 7871) eliminado</td></tr>
+          <tr><th>Respaldo y caché</th><td>LRU en memoria + Edge Cache + prefetch proactivo + respaldo multi-upstream con failover</td></tr>
+          <tr><th>Panel de control</th><td>Separado en otro servicio con autenticación del lado del servidor</td></tr>
+        </tbody>
+      </table>
     </section>
 
-    <section class="card">
-      <h2>Probador en Vivo (Rust WASM O(1) + Deep CNAME Cloaking)</h2>
-      <p>Verifica cualquier dominio contra el millón de reglas en microsegundos o agrégalo a la lista blanca al instante.</p>
-      <form class="tester-form" id="check-form">
-        <input type="text" id="domain-input" placeholder="ej. ads.doubleclick.net o mercadolibre.com.mx" aria-label="Dominio a probar" required />
-        <label style="display:inline-flex;align-items:center;gap:0.4rem;font-size:0.84rem;color:var(--muted);">
-          <input type="checkbox" id="live-cname" checked /> Inspección CNAME
-        </label>
-        <button class="btn btn-primary" type="submit">Probar</button>
-        <button class="btn" type="button" id="allow-btn" title="Permitir dominio temporalmente en este nodo">Permitir</button>
-      </form>
-      <div class="quick-pills" aria-label="Dominios de ejemplo">
-        <button class="pill" type="button" data-domain="pagead2.googlesyndication.com">googlesyndication.com</button>
-        <button class="pill" type="button" data-domain="ads.tiktok.com">ads.tiktok.com</button>
-        <button class="pill" type="button" data-domain="telemetry.microsoft.com">telemetry.microsoft.com</button>
-        <button class="pill" type="button" data-domain="pixel.facebook.com">pixel.facebook.com</button>
-        <button class="pill" type="button" data-domain="mercadolibre.com.mx">mercadolibre.com.mx (seguro)</button>
-        <button class="pill" type="button" data-domain="bbva.mx">bbva.mx (seguro)</button>
-      </div>
-      <div class="result-box" id="result-box" aria-live="polite"></div>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2>Telemetría DNS en Tiempo Real (Privada, 0 IPs guardadas)</h2>
-          <p style="margin:0">Muestra las últimas consultas procesadas por este nodo Edge (WASM + L1/L2 Cache).</p>
-        </div>
-        <button class="btn" type="button" id="refresh-log-btn">Actualizar</button>
-      </div>
-      <div class="log-table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Hora</th>
-              <th>Dominio</th>
-              <th>Tipo</th>
-              <th>Estado</th>
-              <th>WASM</th>
-              <th>Total</th>
-              <th>Regla / Nodo</th>
-            </tr>
-          </thead>
-          <tbody id="query-log-body">
-            <tr><td colspan="7" style="color:var(--muted)">Esperando consultas DNS en este nodo...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>Activar QuickAD en tus Dispositivos</h2>
-      <div class="tablist" role="tablist" aria-label="Guías de configuración por dispositivo">
-        <button type="button" role="tab" id="tab-apple" aria-selected="true" tabindex="0">MacBook / iPhone</button>
-        <button type="button" role="tab" id="tab-browser" aria-selected="false" tabindex="-1">Navegadores</button>
-        <button type="button" role="tab" id="tab-android" aria-selected="false" tabindex="-1">Android</button>
-        <button type="button" role="tab" id="tab-tv" aria-selected="false" tabindex="-1">Smart TV</button>
-      </div>
-
-      <div role="tabpanel" aria-labelledby="tab-apple">
-        <div class="panel-inner">
-          <ol>
-            <li>Haz clic en <strong>Instalar en MacBook / iPhone</strong> arriba (descarga <code>QuickAD.mobileconfig</code>).</li>
-            <li>En <strong>MacBook</strong>: abre <em>Configuración del Sistema → Privacidad y seguridad → Perfiles</em> y dale a <strong>Instalar</strong>.</li>
-            <li>En <strong>iPhone / iPad</strong>: abre <em>Ajustes → Perfil descargado → Instalar</em>.</li>
-            <li>Activa DNS cifrado nativo en Wi-Fi y 4G/5G sin VPN y sin consumir batería.</li>
-          </ol>
-        </div>
-      </div>
-
-      <div role="tabpanel" aria-labelledby="tab-browser" hidden="until-found">
-        <div class="panel-inner">
-          <ol>
-            <li><strong>Chrome / Brave / Edge:</strong> <em>Configuración → Privacidad y seguridad → Seguridad → Usar DNS seguro → Personalizado</em> y pega: <code>${esc(dohUrl)}</code></li>
-            <li><strong>Firefox:</strong> <em>Ajustes → Privacidad y seguridad → DNS sobre HTTPS → Protección máxima → Personalizado</em> y pega la misma URL.</li>
-            <li><strong>Para YouTube sin anuncios en navegador:</strong> instala <strong>uBlock Origin</strong> (Firefox) o usa <strong>Brave</strong>.</li>
-          </ol>
-        </div>
-      </div>
-
-      <div role="tabpanel" aria-labelledby="tab-android" hidden="until-found">
-        <div class="panel-inner">
-          <ol>
-            <li>Instala la app open-source <strong>RethinkDNS</strong> o <strong>Intra</strong> en Android y configura tu servidor DoH personalizado con <code>${esc(dohUrl)}</code>.</li>
-          </ol>
-        </div>
-      </div>
-
-      <div role="tabpanel" aria-labelledby="tab-tv" hidden="until-found">
-        <div class="panel-inner">
-          <p>En tu celular Android viejo (sin Root), corre esto en <strong>Termux</strong> para saltar anuncios y patrocinios de YouTube en tu Smart TV:</p>
-          <pre>pkg update -y && pkg install -y python
-pip install isponsorblocktv
-iSponsorBlockTV --setup
-iSponsorBlockTV</pre>
-        </div>
-      </div>
+    <section>
+      <h2>Instalación rápida en Apple y navegadores</h2>
+      <ol>
+        <li><strong>MacBook:</strong> descarga el perfil arriba, abre <em>Configuración del Sistema → Privacidad y seguridad → Perfiles</em> e instala <code>QuickAD — Edge Ad-Blocker</code>.</li>
+        <li><strong>iPhone / iPad:</strong> descarga el perfil con Safari y abre <em>Ajustes → Perfil descargado → Instalar</em>.</li>
+        <li><strong>Chrome / Brave / Firefox:</strong> activa DNS seguro personalizado con la URL <code>${esc(dohUrl)}</code>.</li>
+      </ol>
     </section>
 
     <footer>
-      QuickAD v2.0 · #![no_std] Rust → WASM BinaryFuse16 · Compilado ${esc(builtDate)} · SHA ${esc(meta.sha256Prefix || "dev")}
+      QuickAD v3.0 · Compilado ${esc(builtDate)} · SHA ${esc(meta.sha256Prefix || "local")}
     </footer>
   </main>
 
@@ -593,53 +287,152 @@ iSponsorBlockTV</pre>
     copyBtn.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(endpoint);
-        copyBtn.textContent = "¡Copiado!";
-        setTimeout(() => (copyBtn.textContent = "Copiar URL"), 1800);
+        copyBtn.textContent = "URL copiada";
+        setTimeout(() => { copyBtn.textContent = "Copiar URL DoH"; }, 1800);
       } catch {}
     });
+  </script>
+</body>
+</html>`;
+}
 
-    // Accessible Tabs (selection follows focus + beforematch sync)
-    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
-    const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+/**
+ * Server-side login page for the separated Admin Worker (`quickad-admin`).
+ */
+export function renderAdminLoginHtml({ error = "", configured = true }) {
+  return `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuickAD Admin — Acceso privado</title>
+  <style>${BASE_STYLES}</style>
+</head>
+<body>
+  <main style="max-width:560px">
+    <header>
+      <div>
+        <h1>QuickAD Admin</h1>
+        <p style="margin:4px 0 0">Panel privado separado del resolver DNS</p>
+      </div>
+    </header>
 
-    function selectTab(targetTab, focus = false) {
-      tabs.forEach((tab, idx) => {
-        const active = tab === targetTab;
-        tab.setAttribute("aria-selected", String(active));
-        tab.tabIndex = active ? 0 : -1;
-        if (active) panels[idx].removeAttribute("hidden");
-        else panels[idx].setAttribute("hidden", "until-found");
-      });
-      if (focus) targetTab.focus();
-    }
+    <section>
+      <h2>Iniciar sesión</h2>
+      <p>Ingresa tu token de administrador para controlar la pausa, la lista blanca y probar dominios. Las consultas DNS no requieren esta sesión.</p>
 
-    tabs.forEach((tab, idx) => {
-      tab.addEventListener("click", () => selectTab(tab, false));
-      tab.addEventListener("keydown", (e) => {
-        let next = idx;
-        if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
-        else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
-        else if (e.key === "Home") next = 0;
-        else if (e.key === "End") next = tabs.length - 1;
-        else return;
-        e.preventDefault();
-        selectTab(tabs[next], true);
-      });
-    });
+      ${error ? `<div class="notice notice-danger">${esc(error)}</div>` : ""}
 
-    panels.forEach((panel, idx) => {
-      panel.addEventListener("beforematch", () => selectTab(tabs[idx], false));
-    });
+      ${
+        configured
+          ? `<form method="POST" action="/auth/login" style="margin-top:20px">
+              <div class="row">
+                <input type="password" name="token" placeholder="Token de administrador" autocomplete="current-password" required autofocus />
+                <button class="btn btn-primary" type="submit">Entrar</button>
+              </div>
+            </form>`
+          : `<div class="notice notice-warn">Configura el secreto con <code>npx wrangler secret put ADMIN_TOKEN --config wrangler.admin.toml</code>.</div>`
+      }
+    </section>
 
-    // Live Telemetry Polling + Pause Control
-    const pauseBtn = document.getElementById("pause-btn");
-    const statusDot = document.getElementById("status-dot");
-    const statusText = document.getElementById("status-text");
-    const statLatency = document.getElementById("stat-latency");
-    const statQueries = document.getElementById("stat-queries");
-    const statBlocked = document.getElementById("stat-blocked");
-    const logBody = document.getElementById("query-log-body");
-    let isPausedState = false;
+    <footer>
+      Sesión firmada en servidor (HttpOnly, Secure, SameSite=Strict) · Sin historial público de consultas.
+    </footer>
+  </main>
+</body>
+</html>`;
+}
+
+/**
+ * Authenticated Admin Panel UI (`quickad-admin`).
+ * Zero query history; aggregate counters, server-protected Pause, Allowlist & Domain Tester.
+ */
+export function renderAdminDashboardHtml({ resolverOrigin, colo, meta }) {
+  const domainsFormatted = (meta.domainCount || 0).toLocaleString("es-MX");
+
+  return `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuickAD Admin — Control privado</title>
+  <style>${BASE_STYLES}</style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>QuickAD Admin v3.0</h1>
+        <p style="margin:4px 0 0" id="status-line">Nodo: <strong>${esc(colo)}</strong> · Verificando estado...</p>
+      </div>
+      <div class="row">
+        <a class="btn" href="${esc(resolverOrigin)}">Ver resolver</a>
+        <form method="POST" action="/auth/logout" style="margin:0">
+          <button class="btn" type="submit">Cerrar sesión</button>
+        </form>
+      </div>
+    </header>
+
+    <section>
+      <h2>Control del bloqueo</h2>
+      <p>Los cambios se guardan en Cloudflare KV y se sincronizan al instante con el resolver DNS por Service Binding interno, sin añadir autenticación a las consultas DNS.</p>
+      <div class="row">
+        <button class="btn btn-warn" type="button" id="pause-btn">Pausar 5 minutos</button>
+        <button class="btn" type="button" id="flush-btn">Vaciar caché L1</button>
+        <button class="btn" type="button" id="refresh-btn">Actualizar métricas</button>
+      </div>
+      <div id="control-msg" class="notice" style="display:none"></div>
+    </section>
+
+    <section>
+      <h2>Lista blanca dinámica</h2>
+      <p>Permite dominios específicos sin desactivar el bloqueo global.</p>
+      <form class="row" id="allow-form">
+        <input type="text" id="allow-input" placeholder="ejemplo: mi-banco.com.mx" aria-label="Dominio para lista blanca" required />
+        <button class="btn btn-primary" type="submit">Agregar a lista blanca</button>
+      </form>
+      <ul class="allow-list" id="allow-list">
+        <li style="color:var(--ink-soft)">Sin dominios dinámicos agregados.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>Probador exacto de dominios (BinaryFuse16 + QADX + CNAME)</h2>
+      <p>Verifica si un dominio está bloqueado por las ${esc(domainsFormatted)} reglas con verificación exacta byte a byte.</p>
+      <form class="row" id="check-form">
+        <input type="text" id="domain-input" placeholder="ejemplo: ads.doubleclick.net o bbva.mx" aria-label="Dominio a verificar" required />
+        <label style="font-size:15px;display:inline-flex;align-items:center;gap:6px">
+          <input type="checkbox" id="live-cname" checked /> CNAME en vivo
+        </label>
+        <button class="btn btn-primary" type="submit">Verificar</button>
+      </form>
+      <div id="check-result" class="notice" style="display:none"></div>
+    </section>
+
+    <section>
+      <h2>Métricas agregadas del nodo (sin historial de dominios)</h2>
+      <p>Por privacidad, QuickAD no registra ni muestra qué dominios visitas. Solo conserva contadores anónimos del motor.</p>
+      <table>
+        <tbody id="metrics-body">
+          <tr><th>Consultas totales (este nodo)</th><td id="m-total">0</td></tr>
+          <tr><th>Bloqueadas (directo / CNAME)</th><td id="m-blocked">0 / 0</td></tr>
+          <tr><th>Falsos positivos de BinaryFuse16 rechazados por índice exacto</th><td id="m-fp">0</td></tr>
+          <tr><th>Aciertos de caché (L1 / SWR / L2 Edge / Negativa)</th><td id="m-cache">0 / 0 / 0 / 0</td></tr>
+          <tr><th>Prefetch proactivo y dual-stack (disparados / aciertos)</th><td id="m-prefetch">0 / 0</td></tr>
+          <tr><th>Respaldo upstream (failover / hedged / stale-on-error)</th><td id="m-fallback">0 / 0 / 0</td></tr>
+          <tr><th>Tiempo medio de filtrado en motor</th><td id="m-us">0 µs</td></tr>
+          <tr><th>Entradas activas en caché L1</th><td id="m-l1">0</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      QuickAD Admin v3.0 · Autenticación en servidor · Cero historial público.
+    </footer>
+  </main>
+
+  <script>
+    let pausedState = false;
 
     function escHtml(s) {
       return String(s || "").replace(/[&<>"']/g, (c) => (
@@ -647,116 +440,142 @@ iSponsorBlockTV</pre>
       ));
     }
 
-    async function refreshStats() {
-      try {
-        const res = await fetch("/api/stats");
-        const data = await res.json();
-        isPausedState = Boolean(data.paused);
-        statusDot.className = isPausedState ? "dot paused" : "dot";
-        statusText.innerHTML = isPausedState
-          ? "Pausado (" + data.pauseRemainingSec + "s)"
-          : "Edge: <strong>" + escHtml(data.edgeColo) + "</strong> · Activo";
-        pauseBtn.textContent = isPausedState ? "Reanudar bloqueo" : "Pausar 5 min";
-
-        const rt = data.runtime || {};
-        if (rt.totalQueries > 0) {
-          statLatency.textContent = rt.avgLookupUs + " µs";
-        }
-        statQueries.textContent = (rt.totalQueries || 0) + " / " + (rt.totalCacheHits || 0) + " cache";
-        statBlocked.textContent = (rt.totalBlocked || 0) + " bloqueadas (" + (rt.blockRatePct || 0) + "%)";
-
-        const logs = data.recentQueries || [];
-        if (logs.length > 0) {
-          logBody.innerHTML = logs.slice(0, 15).map((q) => {
-            const cls = q.status.startsWith("BLOCKED")
-              ? "tag-blocked"
-              : q.status.startsWith("CACHED")
-              ? "tag-cached"
-              : "tag-allowed";
-            const time = (q.ts || "").slice(11, 19);
-            const detail = q.rule ? escHtml(q.rule) : escHtml(q.colo);
-            return "<tr>" +
-              "<td><code>" + escHtml(time) + "</code></td>" +
-              "<td><code>" + escHtml(q.domain) + "</code></td>" +
-              "<td>" + escHtml(q.qtype) + "</td>" +
-              "<td class='" + cls + "'>" + escHtml(q.status) + "</td>" +
-              "<td>" + escHtml(q.lookupUs) + " µs</td>" +
-              "<td>" + escHtml(q.totalMs) + " ms</td>" +
-              "<td><code>" + detail + "</code></td>" +
-              "</tr>";
-          }).join("");
-        }
-      } catch {}
+    function showNotice(el, text, cls = "") {
+      el.className = "notice " + cls;
+      el.textContent = text;
+      el.style.display = "block";
     }
 
-    pauseBtn.addEventListener("click", async () => {
-      await fetch("/api/control", {
+    async function apiPostControl(payload) {
+      const res = await fetch("/api/control", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: isPausedState ? "resume" : "pause", minutes: 5 }),
+        body: JSON.stringify(payload),
       });
+      if (res.status === 401) {
+        location.reload();
+        return null;
+      }
+      return res.json();
+    }
+
+    function renderAllowlist(items) {
+      const listEl = document.getElementById("allow-list");
+      if (!items || items.length === 0) {
+        listEl.innerHTML = '<li style="color:var(--ink-soft)">Sin dominios dinámicos agregados.</li>';
+        return;
+      }
+      listEl.innerHTML = items.map((d) =>
+        '<li><code>' + escHtml(d) + '</code>' +
+        '<button type="button" class="btn btn-danger" data-remove="' + escHtml(d) + '">Quitar</button></li>'
+      ).join("");
+      listEl.querySelectorAll("[data-remove]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await apiPostControl({ action: "unallow", domain: btn.dataset.remove });
+          refreshStats();
+        });
+      });
+    }
+
+    async function refreshStats() {
+      const res = await fetch("/api/stats");
+      if (res.status === 401) {
+        location.reload();
+        return;
+      }
+      const data = await res.json();
+      pausedState = Boolean(data.paused);
+      const statusLine = document.getElementById("status-line");
+      statusLine.innerHTML = pausedState
+        ? "Estado: <strong>Pausado (" + escHtml(data.pauseRemainingSec) + " s restantes)</strong> · Nodo " + escHtml(data.edgeColo)
+        : "Estado: <strong>Protección activa</strong> · Nodo " + escHtml(data.edgeColo);
+
+      const pauseBtn = document.getElementById("pause-btn");
+      pauseBtn.textContent = pausedState ? "Reanudar bloqueo" : "Pausar 5 minutos";
+
+      renderAllowlist(data.dynamicAllowlist || []);
+
+      const rt = data.runtime || {};
+      document.getElementById("m-total").textContent = String(rt.totalQueries || 0);
+      document.getElementById("m-blocked").textContent =
+        (rt.blockedDirect || 0) + " / " + (rt.blockedCname || 0) + " (" + (rt.blockRatePct || 0) + "%)";
+      document.getElementById("m-fp").textContent = String(rt.falsePositivesRejected || 0);
+      document.getElementById("m-cache").textContent =
+        (rt.cacheHitsL1 || 0) + " / " + (rt.cacheHitsSwr || 0) + " / " + (rt.cacheHitsL2 || 0) + " / " + (rt.negativeCacheHits || 0);
+      document.getElementById("m-prefetch").textContent =
+        ((rt.prefetchTriggered || 0) + (rt.companionPrefetched || 0)) + " / " + (rt.prefetchHits || 0);
+      document.getElementById("m-fallback").textContent =
+        (rt.upstreamFallbackHits || 0) + " / " + (rt.upstreamHedgedHits || 0) + " / " + (rt.staleOnErrorHits || 0);
+      document.getElementById("m-us").textContent = (rt.avgLookupUs || 0) + " µs";
+      document.getElementById("m-l1").textContent = (data.l1CacheEntries || 0) + " / " + (data.l1CacheMax || 4096);
+    }
+
+    document.getElementById("pause-btn").addEventListener("click", async () => {
+      const msg = document.getElementById("control-msg");
+      const out = await apiPostControl({ action: pausedState ? "resume" : "pause", minutes: 5 });
+      if (out?.ok) {
+        showNotice(msg, out.paused ? "Bloqueo pausado por 5 minutos." : "Bloqueo reanudado.", "notice-ok");
+        refreshStats();
+      }
+    });
+
+    document.getElementById("flush-btn").addEventListener("click", async () => {
+      const msg = document.getElementById("control-msg");
+      const out = await apiPostControl({ action: "flush_cache" });
+      if (out?.ok) {
+        showNotice(msg, "Caché L1 vaciada (" + (out.clearedEntries || 0) + " entradas).", "notice-ok");
+        refreshStats();
+      }
+    });
+
+    document.getElementById("refresh-btn").addEventListener("click", refreshStats);
+
+    document.getElementById("allow-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = document.getElementById("allow-input");
+      const msg = document.getElementById("control-msg");
+      const d = input.value.trim();
+      if (!d) return;
+      const out = await apiPostControl({ action: "allow", domain: d });
+      if (out?.ok) {
+        input.value = "";
+        showNotice(msg, "Dominio agregado a la lista blanca: " + d, "notice-ok");
+        refreshStats();
+      } else if (out?.error) {
+        showNotice(msg, "Error: " + out.error, "notice-danger");
+      }
+    });
+
+    document.getElementById("check-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const domain = document.getElementById("domain-input").value.trim();
+      const live = document.getElementById("live-cname").checked;
+      const box = document.getElementById("check-result");
+      if (!domain) return;
+      showNotice(box, "Consultando motor exacto...");
+      const res = await fetch("/api/check?domain=" + encodeURIComponent(domain) + "&live=" + (live ? "true" : "false"));
+      if (res.status === 401) {
+        location.reload();
+        return;
+      }
+      const d = await res.json();
+      if (d.error) {
+        showNotice(box, "Error: " + d.error, "notice-danger");
+        return;
+      }
+      const verdict = d.blocked ? "BLOQUEADO" : "PERMITIDO";
+      const rule = d.matchedRule ? " · Regla: " + d.matchedRule : "";
+      const cname = d.cnameChain && d.cnameChain.length ? " · CNAME: " + d.cnameChain.join(" -> ") : "";
+      const exact = d.exactVerified ? "verificación exacta QADX" : "solo BinaryFuse16";
+      showNotice(
+        box,
+        verdict + " (" + d.status + ") — " + d.domain + rule + cname + " · " + d.lookupUs + " µs (" + exact + ")",
+        d.blocked ? "notice-danger" : "notice-ok"
+      );
       refreshStats();
     });
 
-    document.getElementById("refresh-log-btn").addEventListener("click", refreshStats);
-
-    // Live domain tester & instant allowlist
-    const form = document.getElementById("check-form");
-    const input = document.getElementById("domain-input");
-    const liveCname = document.getElementById("live-cname");
-    const resultBox = document.getElementById("result-box");
-    const allowBtn = document.getElementById("allow-btn");
-
-    async function testDomain(domain) {
-      input.value = domain;
-      resultBox.className = "result-box visible";
-      resultBox.textContent = "Consultando Rust WASM BinaryFuse16...";
-      try {
-        const res = await fetch(
-          "/api/check?domain=" + encodeURIComponent(domain) + "&live=" + (liveCname.checked ? "true" : "false")
-        );
-        const data = await res.json();
-        resultBox.className = "result-box visible " + (data.blocked ? "result-blocked" : "result-allowed");
-        const badge = data.blocked ? "BLOQUEADO" : "PERMITIDO";
-        const cnameInfo = data.cnameChain && data.cnameChain.length
-          ? " · CNAME: " + escHtml(data.cnameChain.join(" → "))
-          : "";
-        const ruleInfo = data.matchedRule ? " · Regla: <code>" + escHtml(data.matchedRule) + "</code>" : "";
-        const upInfo = data.upstreamMs != null ? " · Upstream: " + escHtml(data.upstreamMs) + " ms" : "";
-        resultBox.innerHTML =
-          "<strong>" + badge + " (" + escHtml(data.status) + ")</strong> — " +
-          "<code>" + escHtml(data.domain) + "</code>" +
-          ruleInfo + cnameInfo +
-          "<br><span style='color:var(--muted)'>Rust WASM O(1): <strong>" +
-          escHtml(data.lookupUs) + " µs</strong>" + upInfo + " · Nodo: " + escHtml(data.edgeColo) + "</span>";
-        refreshStats();
-      } catch (err) {
-        resultBox.textContent = "Error al consultar: " + err.message;
-      }
-    }
-
-    form.addEventListener("submit", (e) => {
-      e.preventDefault();
-      if (input.value.trim()) testDomain(input.value.trim());
-    });
-
-    allowBtn.addEventListener("click", async () => {
-      const d = input.value.trim();
-      if (!d) return;
-      await fetch("/api/control", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "allow", domain: d }),
-      });
-      testDomain(d);
-    });
-
-    document.querySelectorAll(".pill").forEach((btn) => {
-      btn.addEventListener("click", () => testDomain(btn.dataset.domain));
-    });
-
     refreshStats();
-    setInterval(refreshStats, 5000);
   </script>
 </body>
 </html>`;

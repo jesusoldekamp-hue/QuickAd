@@ -1,14 +1,27 @@
+# QuickAD v3.0 — Public DNS-over-HTTPS Resolver Worker (`quickad`)
+# Exposes ONLY `/dns-query`, `/health`, `/apple.mobileconfig`, and read-only `/`.
+# Zero query history, zero per-query auth overhead, 64 MiB uncompressed Worker budget.
+
 name = "quickad"
 main = "src/worker.js"
-compatibility_date = "2026-01-01"
+compatibility_date = "2026-12-26"
 workers_dev = true
 
 [observability]
 enabled = true
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 0.05
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.05
 
 [[rules]]
 type = "Data"
-globs = ["**/*.bfuse", "**/*.bin"]
+globs = ["**/*.bfuse", "**/*.exact", "**/*.bin"]
 fallthrough = true
 
 [[rules]]
@@ -16,11 +29,20 @@ type = "CompiledWasm"
 globs = ["**/*.wasm"]
 fallthrough = true
 
+[[kv_namespaces]]
+binding = "QUICKAD_CONTROL"
+id = "3d3b5abd75f44e0ea78a6acb858f3239"
+
 [vars]
 UPSTREAM_DOH = "https://cloudflare-dns.com/dns-query"
+FALLBACK_DOH = "https://dns.google/dns-query,https://dns.quad9.net/dns-query"
+UPSTREAM_TIMEOUT_MS = "1800"
+HEDGE_DELAY_MS = "300"
 BLOCK_MODE = "zero_ip"
 CNAME_INSPECTION = "true"
 EDGE_CACHE = "true"
+PREFETCH_COMPANION = "true"
 STRIP_ECS = "true"
 ALLOWLIST = ""
 CUSTOM_BLOCKLIST = ""
+ADMIN_URL = "https://quickad-admin.quickadmilitar.workers.dev"

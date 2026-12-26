@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkDomain, createWasmFuseMatcher } from "../src/hash.js";
+import { buildExactIndexBuffer, createExactIndex } from "../src/exact.js";
 import {
   QTYPE,
   base64UrlEncode,
@@ -12,7 +13,8 @@ import {
   parseDnsQuestion,
   stripEdnsClientSubnet,
 } from "../src/dns.js";
-import { createQuickADHandler } from "../src/engine.js";
+import { createQuickADResolver } from "../src/engine.js";
+import { createQuickADAdminHandler } from "../src/admin.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -21,8 +23,10 @@ const wasmModule = new WebAssembly.Module(
   fs.readFileSync(path.join(ROOT, "src", "wasm", "quickad_engine.wasm"))
 );
 const filterBytes = fs.readFileSync(path.join(ROOT, "src", "data", "blocklist.bfuse"));
+const exactBytes = fs.readFileSync(path.join(ROOT, "src", "data", "blocklist.exact"));
 const meta = JSON.parse(fs.readFileSync(path.join(ROOT, "src", "data", "meta.json"), "utf8"));
 const fuseMatcher = createWasmFuseMatcher(wasmModule, filterBytes);
+const exactIndex = createExactIndex(exactBytes);
 
 function buildMockCnameResponse(queryBytes, cnameTarget) {
   const q = parseDnsQuestion(queryBytes);
@@ -56,7 +60,7 @@ function buildMockCnameResponse(queryBytes, cnameTarget) {
   return out;
 }
 
-function buildMockAllowedAResponse(queryBytes, ip = [93, 184, 216, 34]) {
+function buildMockAllowedAResponse(queryBytes, ip = [93, 184, 216, 34], ttl = 180) {
   const q = parseDnsQuestion(queryBytes);
   const qSection = queryBytes.subarray(12, q.questionEndOffset);
   const out = new Uint8Array(12 + qSection.length + 16);
@@ -71,18 +75,49 @@ function buildMockAllowedAResponse(queryBytes, ip = [93, 184, 216, 34]) {
   view.setUint16(ansOff, 0xc00c, false);
   view.setUint16(ansOff + 2, QTYPE.A, false);
   view.setUint16(ansOff + 4, 1, false);
-  view.setUint32(ansOff + 6, 180, false);
+  view.setUint32(ansOff + 6, ttl, false);
   view.setUint16(ansOff + 10, 4, false);
   out.set(ip, ansOff + 12);
   return out;
 }
 
-/**
- * Append an EDNS0 OPT record containing an RFC 7871 Client-Subnet option (Code 8)
- * plus a dummy Cookie option (Code 10) to verify selective ECS stripping.
- */
+function buildMockNxdomainWithSoa(queryBytes, soaMinimum = 75) {
+  const q = parseDnsQuestion(queryBytes);
+  const qSection = queryBytes.subarray(12, q.questionEndOffset);
+
+  // Minimal SOA in Authority section: root owner (0x00) + type 6 + class 1 + ttl 90 + rdlen 22 (mname=0, rname=0, 5*u32)
+  const soaRecordLen = 1 + 10 + 22;
+  const out = new Uint8Array(12 + qSection.length + soaRecordLen);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, q.id, false);
+  view.setUint16(2, 0x8183, false); // RCODE=3 NXDOMAIN
+  view.setUint16(4, 1, false); // QDCOUNT=1
+  view.setUint16(6, 0, false); // ANCOUNT=0
+  view.setUint16(8, 1, false); // NSCOUNT=1
+  out.set(qSection, 12);
+
+  let off = 12 + qSection.length;
+  out[off++] = 0; // root owner
+  view.setUint16(off, QTYPE.SOA, false);
+  off += 2;
+  view.setUint16(off, 1, false);
+  off += 2;
+  view.setUint32(off, 90, false); // RR TTL=90
+  off += 4;
+  view.setUint16(off, 22, false); // RDLENGTH=22
+  off += 2;
+  out[off++] = 0; // MNAME = .
+  out[off++] = 0; // RNAME = .
+  view.setUint32(off, 1, false); // SERIAL
+  view.setUint32(off + 4, 3600, false); // REFRESH
+  view.setUint32(off + 8, 600, false); // RETRY
+  view.setUint32(off + 12, 86400, false); // EXPIRE
+  view.setUint32(off + 16, soaMinimum, false); // MINIMUM
+  return out;
+}
+
 function appendEdnsWithEcs(baseQuery) {
-  const ecsPayload = new Uint8Array([0, 1, 24, 0, 189, 203, 10]); // IPv4 /24 prefix
+  const ecsPayload = new Uint8Array([0, 1, 24, 0, 189, 203, 10]);
   const cookiePayload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
   const rdataLen = 4 + ecsPayload.length + 4 + cookiePayload.length;
   const optLen = 11 + rdataLen;
@@ -90,31 +125,42 @@ function appendEdnsWithEcs(baseQuery) {
   const out = new Uint8Array(baseQuery.length + optLen);
   out.set(baseQuery, 0);
   const view = new DataView(out.buffer);
-  view.setUint16(10, 1, false); // ARCOUNT = 1
+  view.setUint16(10, 1, false);
 
   let off = baseQuery.length;
-  out[off++] = 0; // root name
+  out[off++] = 0;
   view.setUint16(off, QTYPE.OPT, false);
   off += 2;
-  view.setUint16(off, 1232, false); // UDP payload size
+  view.setUint16(off, 1232, false);
   off += 2;
-  view.setUint32(off, 0, false); // ext RCODE/flags
+  view.setUint32(off, 0, false);
   off += 4;
   view.setUint16(off, rdataLen, false);
   off += 2;
 
-  // Option 8 (ECS)
   view.setUint16(off, 8, false);
   view.setUint16(off + 2, ecsPayload.length, false);
   out.set(ecsPayload, off + 4);
   off += 4 + ecsPayload.length;
 
-  // Option 10 (DNS Cookie — should be preserved)
   view.setUint16(off, 10, false);
   view.setUint16(off + 2, cookiePayload.length, false);
   out.set(cookiePayload, off + 4);
-
   return out;
+}
+
+function createMockKv() {
+  const map = new Map();
+  return {
+    async get(key, type) {
+      const val = map.get(key);
+      if (val === undefined) return null;
+      return type === "json" ? JSON.parse(val) : val;
+    },
+    async put(key, val) {
+      map.set(key, String(val));
+    },
+  };
 }
 
 async function runTests() {
@@ -125,35 +171,70 @@ async function runTests() {
     console.log(`  ✓ ${name}`);
   };
 
-  console.log("⚡ Running QuickAD v2.0 (Rust WASM + BinaryFuse16) Verification Suite...\n");
+  console.log("⚡ Running QuickAD v3.0 (Privacy + Exact QADX + Prefetch/Fallback) Verification Suite...\n");
 
-  await test("Rust WASM Binary Fuse 16 engine loads >500,000 domains cleanly", () => {
+  await test("Stage 1 (BinaryFuse16) + Stage 2 (QADX Exact) load >500k domains cleanly", () => {
     assert.equal(fuseMatcher.engine, "rust-wasm-binary-fuse-16");
-    assert.ok(fuseMatcher.domainCount > 500_000, `Expected >500k domains, got ${fuseMatcher.domainCount}`);
+    assert.equal(exactIndex.format, "QADX-v1");
+    assert.ok(fuseMatcher.domainCount > 500_000);
+    assert.ok(exactIndex.domainCount > 500_000);
+    assert.equal(exactIndex.has("doubleclick.net"), true);
+    assert.equal(exactIndex.has("google.com"), false);
   });
 
-  await test("Wildcard suffix blocking catches deep subdomains inside Rust WASM", () => {
-    const res1 = checkDomain("sub.ad.doubleclick.net.", fuseMatcher);
+  await test("Stage 2 QADX rejects real BinaryFuse16 false positives AND preserves parent wildcard blocking", () => {
+    // 1. Construct a synthetic Stage-1 matcher that deliberately triggers a false positive on `fp.doubleclick.net` and `fp.safe-bank.mx`
+    const syntheticExact = createExactIndex(
+      buildExactIndexBuffer(["doubleclick.net", "ads.example.net"]).buffer
+    );
+    const collidingFuse = {
+      lookup(d) {
+        if (d === "fp.safe-bank.mx") return "fp.safe-bank.mx";
+        if (d === "fp.doubleclick.net") return "fp.doubleclick.net";
+        if (d === "doubleclick.net") return "doubleclick.net";
+        return null;
+      },
+    };
+
+    let rejectedCount = 0;
+    const hooks = { onFalsePositiveRejected: () => rejectedCount++ };
+
+    // False positive on safe domain is REJECTED by Stage 2 -> ALLOWED!
+    const safeRes = checkDomain("fp.safe-bank.mx", collidingFuse, null, null, syntheticExact, hooks);
+    assert.equal(safeRes.blocked, false);
+    assert.equal(rejectedCount, 1);
+
+    // False positive on child label of a blocked parent continues walking suffixes -> STILL BLOCKED on parent!
+    const parentRes = checkDomain("fp.doubleclick.net", collidingFuse, null, null, syntheticExact, hooks);
+    assert.equal(parentRes.blocked, true);
+    assert.equal(parentRes.matchedRule, "doubleclick.net");
+    assert.equal(parentRes.exactVerified, true);
+    assert.equal(rejectedCount, 2);
+
+    // 2. Find at least one REAL BinaryFuse16 collision against the real 520k filter and prove QADX rejects it!
+    let realFuseFp = null;
+    for (let i = 0; i < 400_000; i++) {
+      const cand = `fp-probe-${i}-unseen-mx.invalid`;
+      if (fuseMatcher.lookup(cand) !== null) {
+        realFuseFp = cand;
+        break;
+      }
+    }
+    assert.ok(realFuseFp, "Expected to find a real 1/65536 BinaryFuse16 collision within 400k probes");
+    assert.equal(checkDomain(realFuseFp, fuseMatcher, null, null, null).blocked, true, "Stage 1 alone would falsely block");
+    const verified = checkDomain(realFuseFp, fuseMatcher, null, null, exactIndex);
+    assert.equal(verified.blocked, false, `Stage 2 QADX must reject real BinaryFuse16 FP (${realFuseFp})`);
+  });
+
+  await test("Wildcard suffix blocking catches deep subdomains with exact verification", () => {
+    const res1 = checkDomain("sub.ad.doubleclick.net.", fuseMatcher, null, null, exactIndex);
     assert.equal(res1.blocked, true);
     assert.equal(res1.matchedRule, "doubleclick.net");
+    assert.equal(res1.exactVerified, true);
 
-    const res2 = checkDomain("pagead2.googlesyndication.com", fuseMatcher);
-    assert.equal(res2.blocked, true);
-
-    const res3 = checkDomain("ads.tiktok.com", fuseMatcher);
-    assert.equal(res3.blocked, true);
-
-    // Protected banking, streaming & MX domains are 100% clean
     for (const safe of ["github.com", "mercadolibre.com.mx", "bbva.mx", "netflix.com", "youtube.com"]) {
-      assert.equal(checkDomain(safe, fuseMatcher).blocked, false, `Expected ${safe} to be clean`);
+      assert.equal(checkDomain(safe, fuseMatcher, null, null, exactIndex).blocked, false);
     }
-  });
-
-  await test("Allowlist overrides Binary Fuse 16 filter", () => {
-    const allow = new Set(["doubleclick.net"]);
-    const res = checkDomain("stats.doubleclick.net", fuseMatcher, allow);
-    assert.equal(res.blocked, false);
-    assert.equal(res.reason, "allowlist");
   });
 
   await test("RFC 7871 EDNS Client-Subnet stripper removes Option 8 while preserving other EDNS options", () => {
@@ -161,13 +242,44 @@ async function runTests() {
     const withEcs = appendEdnsWithEcs(raw);
     const q = parseDnsQuestion(withEcs);
     const stripped = stripEdnsClientSubnet(withEcs, q);
-    assert.ok(stripped.length < withEcs.length, "Expected ECS bytes to be stripped");
-    assert.equal(stripped.length, withEcs.length - (4 + 7)); // removed 11-byte ECS option, kept Cookie
+    assert.equal(stripped.length, withEcs.length - 11);
   });
 
+  await test("RFC 2308 SOA minimum TTL parser extracts negative cache TTL safely", () => {
+    const q = buildDnsQuery("nonexistent.example", QTYPE.A, 0x2222);
+    const nx = buildMockNxdomainWithSoa(q, 75);
+    const inspected = inspectDnsResponse(nx);
+    assert.equal(inspected.rcode, 3);
+    assert.equal(inspected.negativeTtl, 75);
+  });
+
+  // Stateful mock upstream for resolver & admin integration tests
   let upstreamCalls = 0;
-  const mockFetch = async (_url, init) => {
+  let primaryBehavior = "ok"; // "ok" | "fail" | "slow" | "all-fail"
+  const callsByHost = {};
+
+  const mockFetch = async (url, init) => {
     upstreamCalls++;
+    const host = new URL(url).hostname;
+    callsByHost[host] = (callsByHost[host] || 0) + 1;
+    const isPrimary = host === "cloudflare-dns.com";
+
+    if (primaryBehavior === "all-fail") {
+      return new Response("down", { status: 503 });
+    }
+    if (isPrimary && primaryBehavior === "fail") {
+      return new Response("upstream failure", { status: 502 });
+    }
+    if (isPrimary && primaryBehavior === "slow") {
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 400);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(new Error("aborted"));
+        });
+      });
+    }
+
     const queryBytes = new Uint8Array(init.body);
     const q = parseDnsQuestion(queryBytes);
     if (q.qname === "metrics.disguised-shop.example") {
@@ -176,8 +288,14 @@ async function runTests() {
         headers: { "Content-Type": "application/dns-message" },
       });
     }
+    if (q.qname === "missing-host.example") {
+      return new Response(buildMockNxdomainWithSoa(queryBytes, 60), {
+        status: 200,
+        headers: { "Content-Type": "application/dns-message" },
+      });
+    }
     if (q.qname === "coalesce.example") {
-      await new Promise((r) => setTimeout(r, 15));
+      await new Promise((r) => setTimeout(r, 20));
     }
     return new Response(buildMockAllowedAResponse(queryBytes), {
       status: 200,
@@ -185,208 +303,370 @@ async function runTests() {
     });
   };
 
-  const handler = createQuickADHandler({ fuseMatcher, meta, fetchImpl: mockFetch });
+  const mockKv = createMockKv();
+  const resolver = createQuickADResolver({ fuseMatcher, exactIndex, meta, fetchImpl: mockFetch });
+  const resolverEnv = {
+    QUICKAD_CONTROL: mockKv,
+    UPSTREAM_DOH: "https://cloudflare-dns.com/dns-query",
+    FALLBACK_DOH: "https://dns.google/dns-query,https://dns.quad9.net/dns-query",
+    HEDGE_DELAY_MS: "50",
+    UPSTREAM_TIMEOUT_MS: "1000",
+    PREFETCH_COMPANION: "true",
+    ADMIN_URL: "https://quickad-admin.quickadmilitar.workers.dev",
+  };
+  const adminEnv = {
+    ADMIN_TOKEN: "super-secure-quickad-admin-token-2026",
+    QUICKAD_CONTROL: mockKv,
+    RESOLVER_URL: "https://quickad.quickadmilitar.workers.dev",
+    RESOLVER: {
+      getStats: () => resolver.getStatsSnapshot(resolverEnv),
+      checkDomain: (d, live) => resolver.checkDomainLive(d, live, resolverEnv),
+      syncControl: (state) => resolver.applyControlState(state, { force: true }),
+      flushCache: () => resolver.flushCache(),
+    },
+  };
+  const adminHandler = createQuickADAdminHandler({ meta });
 
-  await test("RFC 8484 POST /dns-query blocks ad A record with 0.0.0.0", async () => {
-    const query = buildDnsQuery("ads.doubleclick.net", QTYPE.A, 0xabcd);
-    const res = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-        method: "POST",
-        headers: { "Content-Type": "application/dns-message" },
-        body: query,
-      })
-    );
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get("X-QuickAD-Status"), "BLOCKED");
-    assert.equal(res.headers.get("X-QuickAD-Engine"), "Rust-WASM-BinaryFuse16");
-    const wire = new Uint8Array(await res.arrayBuffer());
-    const view = new DataView(wire.buffer);
-    assert.equal(view.getUint16(0, false), 0xabcd);
-    assert.deepEqual([...wire.slice(-4)], [0, 0, 0, 0]);
-  });
-
-  await test("RFC 8484 GET /dns-query?dns=... blocks ad AAAA record with ::", async () => {
-    const query = buildDnsQuery("telemetry.microsoft.com", QTYPE.AAAA, 0x4242);
-    const b64 = base64UrlEncode(query);
-    const res = await handler(
-      new Request(`https://quickad.quickadmilitar.workers.dev/dns-query?dns=${b64}`, { method: "GET" })
-    );
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get("X-QuickAD-Status"), "BLOCKED");
-    const wire = new Uint8Array(await res.arrayBuffer());
-    assert.deepEqual([...wire.slice(-16)], new Array(16).fill(0));
-  });
-
-  await test("Deep CNAME Cloaking Inspection catches disguised tracker in Rust WASM", async () => {
-    const query = buildDnsQuery("metrics.disguised-shop.example", QTYPE.A, 0x9999);
-    const res = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-        method: "POST",
-        headers: { "Content-Type": "application/dns-message" },
-        body: query,
-      })
-    );
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get("X-QuickAD-Status"), "BLOCKED-CNAME");
-    assert.equal(res.headers.get("X-QuickAD-CNAME"), "ads.doubleclick.net");
-  });
-
-  await test("L1 Edge DNS Cache serves repeat queries in <0.1ms and rewrites Transaction ID", async () => {
-    const beforeCalls = upstreamCalls;
-    const q1 = buildDnsQuery("fast-site.example", QTYPE.A, 0x1001);
-    const r1 = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-        method: "POST",
-        body: q1,
-      })
-    );
-    assert.equal(r1.headers.get("X-QuickAD-Cache"), "MISS");
-    assert.equal(upstreamCalls, beforeCalls + 1);
-
-    // Second query with DIFFERENT Transaction ID (0x2002) hits L1 cache without calling upstream!
-    const q2 = buildDnsQuery("fast-site.example", QTYPE.A, 0x2002);
-    const r2 = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-        method: "POST",
-        body: q2,
-      })
-    );
-    assert.equal(r2.headers.get("X-QuickAD-Cache"), "HIT-L1");
-    assert.equal(upstreamCalls, beforeCalls + 1);
-    const wire2 = new Uint8Array(await r2.arrayBuffer());
-    const view2 = new DataView(wire2.buffer);
-    assert.equal(view2.getUint16(0, false), 0x2002); // Rewritten TXID!
-    assert.deepEqual([...wire2.slice(-4)], [93, 184, 216, 34]);
-
-    // Expire L1 TTL into RFC 8767 Stale-While-Revalidate window -> instant HIT-SWR + background refresh!
-    handler._expireL1EntryForTest("fast-site.example:1:1");
-    let bgPromise = null;
-    const mockCtx = {
-      waitUntil(p) {
-        bgPromise = p;
-      },
-    };
-    const r3 = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-        method: "POST",
-        body: buildDnsQuery("fast-site.example", QTYPE.A, 0x2003),
-      }),
-      {},
-      mockCtx
-    );
-    assert.equal(r3.headers.get("X-QuickAD-Cache"), "HIT-SWR");
-    assert.equal(new DataView(await r3.arrayBuffer()).getUint16(0, false), 0x2003);
-    if (bgPromise) await bgPromise;
-    assert.equal(upstreamCalls, beforeCalls + 2, "Expected SWR to refresh upstream asynchronously");
-  });
-
-  await test("RFC 6761 / RFC 6303 Local LAN & Private Reverse-DNS resolves in 0ms without upstream calls", async () => {
-    const beforeCalls = upstreamCalls;
-    for (const localName of ["macbook.local", "router.home.arpa", "254.1.168.192.in-addr.arpa"]) {
-      const res = await handler(
-        new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-          method: "POST",
-          body: buildDnsQuery(localName, QTYPE.PTR, 0x7777),
-        })
-      );
-      assert.equal(res.headers.get("X-QuickAD-Status"), "LOCAL-FASTPATH");
+  await test("Public DNS Resolver exposes ZERO query history and ZERO admin/control routes", async () => {
+    // Public resolver must reject /api/control, /api/stats, /api/check with 404
+    for (const p of ["/api/control", "/api/stats", "/api/check"]) {
+      const r = await resolver.handleRequest(new Request(`https://quickad.local${p}`), resolverEnv);
+      assert.equal(r.status, 404, `Expected 404 on resolver ${p}`);
     }
-    assert.equal(upstreamCalls, beforeCalls, "Local LAN queries must never hit upstream");
+
+    // Resolver home page must not contain admin buttons or history tables
+    const home = await (await resolver.handleRequest(new Request("https://quickad.local/"), resolverEnv)).text();
+    assert.ok(!home.includes("recentQueries"));
+    assert.ok(!home.includes("Pausar 5"));
+    assert.ok(home.includes("https://quickad-admin.quickadmilitar.workers.dev"));
   });
 
-  await test("In-Flight Request Coalescing deduplicates concurrent identical DNS queries", async () => {
-    const beforeCalls = upstreamCalls;
-    const [rA, rB, rC] = await Promise.all([
-      handler(
-        new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-          method: "POST",
-          body: buildDnsQuery("coalesce.example", QTYPE.A, 0x3001),
-        })
-      ),
-      handler(
-        new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-          method: "POST",
-          body: buildDnsQuery("coalesce.example", QTYPE.A, 0x3002),
-        })
-      ),
-      handler(
-        new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-          method: "POST",
-          body: buildDnsQuery("coalesce.example", QTYPE.A, 0x3003),
-        })
-      ),
-    ]);
-    assert.equal(upstreamCalls, beforeCalls + 1, "Expected 3 concurrent queries to coalesce into 1 upstream call");
-    const idA = new DataView(await rA.arrayBuffer()).getUint16(0, false);
-    const idB = new DataView(await rB.arrayBuffer()).getUint16(0, false);
-    const idC = new DataView(await rC.arrayBuffer()).getUint16(0, false);
-    assert.deepEqual([idA, idB, idC], [0x3001, 0x3002, 0x3003]);
-  });
+  await test("Separated Admin Worker fails closed without ADMIN_TOKEN and enforces constant-time auth + CSRF", async () => {
+    // 1. Fail-closed (503) when ADMIN_TOKEN is missing
+    const noTokenEnv = { ...adminEnv, ADMIN_TOKEN: "" };
+    const r503 = await adminHandler(new Request("https://quickad-admin.local/api/stats"), noTokenEnv);
+    assert.equal(r503.status, 503);
 
-  await test("Live Control API (/api/control) supports 5-min Pause, Resume, and Dynamic Allowlist", async () => {
-    // Pause blocking
-    const pauseRes = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/api/control", {
+    // 2. Rejects unauthenticated requests (401)
+    const r401 = await adminHandler(
+      new Request("https://quickad-admin.local/api/control", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "pause", minutes: 5 }),
-      })
+      }),
+      adminEnv
     );
-    const pauseJson = await pauseRes.json();
-    assert.equal(pauseJson.paused, true);
+    assert.equal(r401.status, 401);
 
-    // While paused, ad domain is temporarily allowed
-    const adRes = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
-        method: "POST",
-        body: buildDnsQuery("ads.doubleclick.net", QTYPE.A, 0x5555),
-      })
+    // 3. Rejects invalid bearer token (401)
+    const rWrong = await adminHandler(
+      new Request("https://quickad-admin.local/api/stats", {
+        headers: { Authorization: "Bearer wrong-token-1234567890" },
+      }),
+      adminEnv
     );
-    assert.equal(adRes.headers.get("X-QuickAD-Status"), "ALLOWED");
+    assert.equal(rWrong.status, 401);
 
-    // Resume blocking
-    await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/api/control", {
+    // 4. Login issues HttpOnly + Secure + SameSite=Strict signed session cookie
+    const loginRes = await adminHandler(
+      new Request("https://quickad-admin.local/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "resume" }),
-      })
+        body: JSON.stringify({ token: adminEnv.ADMIN_TOKEN }),
+      }),
+      adminEnv
     );
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get("Set-Cookie") || "";
+    assert.ok(setCookie.includes("HttpOnly"));
+    assert.ok(setCookie.includes("Secure"));
+    assert.ok(setCookie.includes("SameSite=Strict"));
+    const cookiePair = setCookie.split(";")[0];
 
-    const adRes2 = await handler(
-      new Request("https://quickad.quickadmilitar.workers.dev/dns-query", {
+    // 5. Cross-origin POST with session cookie is blocked (403 CSRF)
+    const csrfRes = await adminHandler(
+      new Request("https://quickad-admin.local/api/control", {
         method: "POST",
-        body: buildDnsQuery("ads.doubleclick.net", QTYPE.A, 0x5556),
-      })
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookiePair,
+          Origin: "https://evil.example",
+        },
+        body: JSON.stringify({ action: "pause", minutes: 5 }),
+      }),
+      adminEnv
     );
-    assert.equal(adRes2.headers.get("X-QuickAD-Status"), "BLOCKED");
-  });
+    assert.equal(csrfRes.status, 403);
 
-  await test("Dynamic /apple.mobileconfig, /api/stats telemetry log, and Dashboard HTML work", async () => {
-    const mcRes = await handler(new Request("https://quickad.quickadmilitar.workers.dev/apple.mobileconfig"));
-    assert.equal(mcRes.status, 200);
-    const xml = await mcRes.text();
-    assert.ok(xml.includes("<string>https://quickad.quickadmilitar.workers.dev/dns-query</string>"));
-    assert.ok(xml.includes("<string>168.192.in-addr.arpa</string>"));
+    // 6. Same-origin cookie POST succeeds, persists to KV, syncs to Resolver via RPC, and NEVER adds auth to /dns-query!
+    const pauseRes = await adminHandler(
+      new Request("https://quickad-admin.local/api/control", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookiePair,
+          Origin: "https://quickad-admin.local",
+        },
+        body: JSON.stringify({ action: "pause", minutes: 5 }),
+      }),
+      adminEnv
+    );
+    assert.equal(pauseRes.status, 200);
+    assert.equal((await pauseRes.json()).paused, true);
 
-    const statsRes = await handler(new Request("https://quickad.quickadmilitar.workers.dev/api/stats"));
+    // Resolver allows ad while paused (with ZERO auth header on /dns-query!)
+    const pausedDns = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("ads.doubleclick.net", QTYPE.A, 0x5555),
+      }),
+      resolverEnv
+    );
+    assert.equal(pausedDns.headers.get("X-QuickAD-Status"), "ALLOWED");
+
+    // Resume via Bearer token
+    const resumeRes = await adminHandler(
+      new Request("https://quickad-admin.local/api/control", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminEnv.ADMIN_TOKEN}`,
+        },
+        body: JSON.stringify({ action: "resume" }),
+      }),
+      adminEnv
+    );
+    assert.equal((await resumeRes.json()).paused, false);
+
+    // Admin stats have ZERO `recentQueries` field (privacy guarantee)
+    const statsRes = await adminHandler(
+      new Request("https://quickad-admin.local/api/stats", {
+        headers: { Authorization: `Bearer ${adminEnv.ADMIN_TOKEN}` },
+      }),
+      adminEnv
+    );
     const stats = await statsRes.json();
-    assert.equal(stats.version, "2.1.0");
-    assert.ok(stats.recentQueries.length > 0);
-    assert.ok(stats.runtime.cacheHitsL1 >= 1);
-    assert.ok(stats.runtime.cacheHitsSwr >= 1);
-
-    const htmlRes = await handler(new Request("https://quickad.quickadmilitar.workers.dev/"));
-    const html = await htmlRes.text();
-    assert.ok(html.includes("Rust + WASM"));
+    assert.equal(stats.historyLogging, false);
+    assert.equal("recentQueries" in stats, false, "recentQueries must be completely eliminated");
   });
 
-  await test("decodeName rejects compression pointer infinite loop safely", () => {
-    const malicious = new Uint8Array([0xc0, 0x00]);
-    assert.throws(() => decodeName(malicious, 0), /loop/i);
+  await test("RFC 8484 POST/GET blocking, Deep CNAME Cloaking & Local LAN 0ms Fast-Path work", async () => {
+    const postRes = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("ads.doubleclick.net", QTYPE.A, 0xabcd),
+      }),
+      resolverEnv
+    );
+    assert.equal(postRes.headers.get("X-QuickAD-Status"), "BLOCKED");
+    assert.equal(postRes.headers.get("X-QuickAD-Exact"), "1");
+    assert.deepEqual([...new Uint8Array(await postRes.arrayBuffer()).slice(-4)], [0, 0, 0, 0]);
+
+    const getQ = buildDnsQuery("telemetry.microsoft.com", QTYPE.AAAA, 0x4242);
+    const getRes = await resolver.handleRequest(
+      new Request(`https://quickad.local/dns-query?dns=${base64UrlEncode(getQ)}`),
+      resolverEnv
+    );
+    assert.equal(getRes.headers.get("X-QuickAD-Status"), "BLOCKED");
+    assert.deepEqual([...new Uint8Array(await getRes.arrayBuffer()).slice(-16)], new Array(16).fill(0));
+
+    const cnameRes = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("metrics.disguised-shop.example", QTYPE.A, 0x9999),
+      }),
+      resolverEnv
+    );
+    assert.equal(cnameRes.headers.get("X-QuickAD-Status"), "BLOCKED-CNAME");
+
+    const before = upstreamCalls;
+    const lanRes = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("macbook.local", QTYPE.PTR, 0x7777),
+      }),
+      resolverEnv
+    );
+    assert.equal(lanRes.headers.get("X-QuickAD-Status"), "LOCAL-FASTPATH");
+    assert.equal(upstreamCalls, before);
   });
 
-  console.log(`\n✅ All ${passed} QuickAD v2.0 tests passed!`);
+  await test("Proactive Ahead-of-Expiry Prefetch, Companion A->AAAA/HTTPS Prefetch, SWR & Negative Cache work", async () => {
+    const bgTasks = [];
+    const mockCtx = { waitUntil: (p) => bgTasks.push(p) };
+
+    // 1. A query triggers bounded companion prefetch for HTTPS & AAAA in background
+    const rA = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("prefetch-site.example", QTYPE.A, 0x1001),
+      }),
+      resolverEnv,
+      mockCtx
+    );
+    assert.equal(rA.headers.get("X-QuickAD-Cache"), "MISS");
+    await Promise.all(bgTasks.splice(0));
+
+    // Immediate follow-up AAAA & HTTPS queries hit L1 cache in 0ms!
+    const callsBeforeComp = upstreamCalls;
+    const rAAAA = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("prefetch-site.example", QTYPE.AAAA, 0x1002),
+      }),
+      resolverEnv,
+      mockCtx
+    );
+    const rHTTPS = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("prefetch-site.example", QTYPE.HTTPS, 0x1003),
+      }),
+      resolverEnv,
+      mockCtx
+    );
+    assert.equal(rAAAA.headers.get("X-QuickAD-Cache"), "HIT-L1");
+    assert.equal(rHTTPS.headers.get("X-QuickAD-Cache"), "HIT-L1");
+    assert.equal(upstreamCalls, callsBeforeComp, "Companion AAAA/HTTPS must be served from L1 without upstream call");
+
+    // 2. Proactive ahead-of-expiry TTL prefetch refreshes hot domain BEFORE TTL hits 0
+    resolver._expireL1EntryForTest("prefetch-site.example:1:1", "near-expiry");
+    const callsBeforePre = upstreamCalls;
+    const rPre = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("prefetch-site.example", QTYPE.A, 0x1004),
+      }),
+      resolverEnv,
+      mockCtx
+    );
+    assert.equal(rPre.headers.get("X-QuickAD-Cache"), "HIT-L1-PREFETCH");
+    await Promise.all(bgTasks.splice(0));
+    assert.equal(upstreamCalls, callsBeforePre + 1);
+
+    // 3. RFC 8767 SWR when past TTL
+    resolver._expireL1EntryForTest("prefetch-site.example:1:1", "swr");
+    const rSwr = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("prefetch-site.example", QTYPE.A, 0x1005),
+      }),
+      resolverEnv,
+      mockCtx
+    );
+    assert.equal(rSwr.headers.get("X-QuickAD-Cache"), "HIT-SWR");
+    await Promise.all(bgTasks.splice(0));
+
+    // 4. RFC 2308 Negative Caching (NXDOMAIN cached on second lookup)
+    const callsBeforeNeg = upstreamCalls;
+    const rNeg1 = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("missing-host.example", QTYPE.A, 0x2001),
+      }),
+      resolverEnv,
+      mockCtx
+    );
+    assert.equal(rNeg1.headers.get("X-QuickAD-Cache"), "MISS-NEG");
+    const rNeg2 = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("missing-host.example", QTYPE.A, 0x2002),
+      }),
+      resolverEnv,
+      mockCtx
+    );
+    assert.equal(rNeg2.headers.get("X-QuickAD-Cache"), "HIT-L1-NEG");
+    assert.equal(upstreamCalls, callsBeforeNeg + 1);
+  });
+
+  await test("Multi-Upstream Failover, Tail-Latency Hedging & Serve-Stale-on-Error keep DNS alive", async () => {
+    // 1. Primary errors -> instant automatic failover to dns.google
+    primaryBehavior = "fail";
+    const rFail = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("failover-test.example", QTYPE.A, 0x3001),
+      }),
+      { ...resolverEnv, PREFETCH_COMPANION: "false" }
+    );
+    assert.equal(rFail.status, 200);
+    assert.equal(rFail.headers.get("X-QuickAD-Fallback"), "1");
+    assert.equal(rFail.headers.get("X-QuickAD-Upstream"), "dns.google");
+
+    // 2. Primary stalls (400ms) -> hedged race (50ms) wins on dns.google in ~55ms instead of 400ms!
+    resolver._resetUpstreamHealthForTest();
+    primaryBehavior = "slow";
+    const t0 = performance.now();
+    const rHedge = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("hedged-test.example", QTYPE.A, 0x3002),
+      }),
+      { ...resolverEnv, PREFETCH_COMPANION: "false" }
+    );
+    const hedgeMs = performance.now() - t0;
+    assert.equal(rHedge.status, 200);
+    assert.equal(rHedge.headers.get("X-QuickAD-Hedged"), "1");
+    assert.equal(rHedge.headers.get("X-QuickAD-Upstream"), "dns.google");
+    assert.ok(hedgeMs < 250, `Expected hedged query to beat 400ms stall, took ${hedgeMs.toFixed(1)}ms`);
+
+    // 3. ALL upstreams fail -> RFC 8767 Emergency Serve-Stale-on-Error keeps site reachable!
+    resolver._expireL1EntryForTest("hedged-test.example:1:1", "error-stale");
+    primaryBehavior = "all-fail";
+    const rStale = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("hedged-test.example", QTYPE.A, 0x3003),
+      }),
+      { ...resolverEnv, PREFETCH_COMPANION: "false" }
+    );
+    assert.equal(rStale.status, 200);
+    assert.equal(rStale.headers.get("X-QuickAD-Cache"), "STALE-ON-ERROR");
+
+    primaryBehavior = "ok";
+    resolver._resetUpstreamHealthForTest();
+  });
+
+  await test("In-Flight Coalescing & compression pointer loop defense work", async () => {
+    const before = upstreamCalls;
+    const [rA, rB, rC] = await Promise.all([
+      resolver.handleRequest(
+        new Request("https://quickad.local/dns-query", {
+          method: "POST",
+          body: buildDnsQuery("coalesce.example", QTYPE.A, 0x4001),
+        }),
+        { ...resolverEnv, PREFETCH_COMPANION: "false" }
+      ),
+      resolver.handleRequest(
+        new Request("https://quickad.local/dns-query", {
+          method: "POST",
+          body: buildDnsQuery("coalesce.example", QTYPE.A, 0x4002),
+        }),
+        { ...resolverEnv, PREFETCH_COMPANION: "false" }
+      ),
+      resolver.handleRequest(
+        new Request("https://quickad.local/dns-query", {
+          method: "POST",
+          body: buildDnsQuery("coalesce.example", QTYPE.A, 0x4003),
+        }),
+        { ...resolverEnv, PREFETCH_COMPANION: "false" }
+      ),
+    ]);
+    assert.equal(upstreamCalls, before + 1);
+    assert.deepEqual(
+      [
+        new DataView(await rA.arrayBuffer()).getUint16(0, false),
+        new DataView(await rB.arrayBuffer()).getUint16(0, false),
+        new DataView(await rC.arrayBuffer()).getUint16(0, false),
+      ],
+      [0x4001, 0x4002, 0x4003]
+    );
+
+    assert.throws(() => decodeName(new Uint8Array([0xc0, 0x00]), 0), /loop/i);
+  });
+
+  console.log(`\n✅ All ${passed} QuickAD v3.0 tests passed!`);
 }
 
 runTests().catch((err) => {

@@ -348,12 +348,14 @@ export function buildBlockedResponse(queryBytes, question, mode = "zero_ip") {
 }
 
 /**
- * Inspect an upstream DNS wire-format response to extract all CNAME targets
- * (for Deep CNAME Cloaking protection) and minimum answer TTL.
+ * Inspect an upstream DNS wire-format response to extract:
+ * - all CNAME targets (for Deep CNAME Cloaking protection)
+ * - minimum answer TTL (clamped 30–3600s)
+ * - RFC 2308 Authority SOA negative cache TTL (clamped 30–120s) for NXDOMAIN / NODATA
  */
 export function inspectDnsResponse(buf) {
   if (!(buf instanceof Uint8Array) || buf.length < 12) {
-    return { cnames: [], minTtl: 60, rcode: 0, answerCount: 0 };
+    return { cnames: [], minTtl: 60, negativeTtl: 60, rcode: 0, answerCount: 0, authorityCount: 0 };
   }
 
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -361,13 +363,16 @@ export function inspectDnsResponse(buf) {
   const rcode = flags & 0x000f;
   const qdcount = view.getUint16(4, false);
   const ancount = view.getUint16(6, false);
+  const nscount = view.getUint16(8, false);
 
   let offset = 12;
 
   for (let i = 0; i < qdcount; i++) {
     const { nextOffset } = decodeName(buf, offset);
     offset = nextOffset + 4;
-    if (offset > buf.length) return { cnames: [], minTtl: 60, rcode, answerCount: ancount };
+    if (offset > buf.length) {
+      return { cnames: [], minTtl: 60, negativeTtl: 60, rcode, answerCount: ancount, authorityCount: nscount };
+    }
   }
 
   const cnames = [];
@@ -403,11 +408,50 @@ export function inspectDnsResponse(buf) {
     offset = rdataStart + rdlength;
   }
 
+  // RFC 2308 §5: extract SOA minimum TTL from Authority section for safe negative caching
+  let negativeTtl = 60;
+  let sawSoa = false;
+  for (let i = 0; i < nscount; i++) {
+    if (offset >= buf.length) break;
+    let nextOffset;
+    try {
+      ({ nextOffset } = decodeName(buf, offset));
+    } catch {
+      break;
+    }
+    if (nextOffset + 10 > buf.length) break;
+
+    const rtype = view.getUint16(nextOffset, false);
+    const rrTtl = view.getUint32(nextOffset + 4, false);
+    const rdlength = view.getUint16(nextOffset + 8, false);
+    const rdataStart = nextOffset + 10;
+    const rdataEnd = rdataStart + rdlength;
+    if (rdataEnd > buf.length) break;
+
+    if (rtype === QTYPE.SOA && !sawSoa) {
+      try {
+        const mname = decodeName(buf, rdataStart);
+        const rname = decodeName(buf, mname.nextOffset);
+        if (rname.nextOffset + 20 <= rdataEnd) {
+          const soaMinimum = view.getUint32(rname.nextOffset + 16, false);
+          negativeTtl = Math.min(rrTtl, soaMinimum);
+          sawSoa = true;
+        }
+      } catch {
+        // Ignore malformed SOA RDATA
+      }
+    }
+
+    offset = rdataEnd;
+  }
+
   return {
     cnames,
     minTtl: Math.max(30, Math.min(3600, minTtl)),
+    negativeTtl: Math.max(30, Math.min(120, negativeTtl)),
     rcode,
     answerCount: ancount,
+    authorityCount: nscount,
   };
 }
 

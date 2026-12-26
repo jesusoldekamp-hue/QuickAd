@@ -21,14 +21,21 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Compile fresh HaGeZi PRO Mini + TIF Mini binary index
+      - name: Compile fresh BinaryFuse16 + QADX Exact Verification Index
         run: npm run build:lists
 
-      - name: Run QuickAD test suite
+      - name: Run QuickAD v3.0 verification suite
         run: npm test
 
-      - name: Deploy updated QuickAD Worker to Cloudflare Edge
+      - name: Deploy QuickAD DNS Resolver Worker
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Deploy QuickAD Separated Admin Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --config wrangler.admin.toml

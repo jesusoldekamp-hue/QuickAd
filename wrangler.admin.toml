@@ -1,0 +1,32 @@
+# QuickAD v3.0 — Separated Admin Panel Worker (`quickad-admin`)
+# Protected server-side via Wrangler secret `ADMIN_TOKEN` (fail-closed if unset).
+# Communicates with `quickad` internally via Cloudflare Service Binding RPC (`RESOLVER`)
+# and persists pause / dynamic allowlist state in `QUICKAD_CONTROL` KV.
+
+name = "quickad-admin"
+main = "src/admin-worker.js"
+compatibility_date = "2026-12-26"
+workers_dev = true
+
+[observability]
+enabled = true
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 0.25
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+[[services]]
+binding = "RESOLVER"
+service = "quickad"
+
+[[kv_namespaces]]
+binding = "QUICKAD_CONTROL"
+id = "3d3b5abd75f44e0ea78a6acb858f3239"
+
+[vars]
+RESOLVER_URL = "https://quickad.quickadmilitar.workers.dev"
