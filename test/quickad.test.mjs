@@ -680,6 +680,7 @@ async function runTests() {
     assert.ok(xml.includes("<string>com.apple.dnsSettings.managed</string>"));
     assert.ok(xml.includes("<string>https://quickad.quickadmilitar.workers.dev/dns-query</string>"));
     assert.ok(xml.includes("<key>PayloadRemovalDisallowed</key>\n  <false/>"));
+    assert.ok(xml.includes("<key>PayloadScope</key>\n  <string>System</string>"));
     assert.ok(xml.includes("<string>3gppnetwork.org</string>"));
     assert.ok(xml.includes("<string>mask.icloud.com</string>"));
     assert.ok(xml.includes("<string>netcts.cdn-apple.com</string>"));

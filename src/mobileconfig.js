@@ -134,6 +134,8 @@ export function generateAppleMobileConfig(origin) {
   <string>QuickAD Open Source</string>
   <key>PayloadRemovalDisallowed</key>
   <false/>
+  <key>PayloadScope</key>
+  <string>System</string>
   <key>PayloadType</key>
   <string>Configuration</string>
   <key>PayloadUUID</key>
