@@ -1,0 +1,35 @@
+{
+  "name": "QuickAD",
+  "profile": "pro.mini + tif.mini",
+  "domainCount": 239447,
+  "binaryBytes": 1915576,
+  "binaryMB": 1.83,
+  "maxBinarySearchSteps": 18,
+  "hashAlgorithm": "FNV-1a-64",
+  "sha256Prefix": "b9de7f1ad63e5f27",
+  "builtAt": "2026-12-26T20:43:24.472Z",
+  "buildMs": 1308,
+  "sources": [
+    {
+      "id": "hagezi-pro-mini",
+      "name": "HaGeZi Multi PRO Mini",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.mini-onlydomains.txt",
+      "addedDomains": 124107,
+      "status": "ok"
+    },
+    {
+      "id": "hagezi-tif-mini",
+      "name": "HaGeZi Threat Intelligence Feeds Mini",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt",
+      "addedDomains": 115336,
+      "status": "ok"
+    }
+  ],
+  "defaultAllowlist": [
+    "apple.com",
+    "icloud.com",
+    "cloudflare-dns.com",
+    "github.com",
+    "raw.githubusercontent.com"
+  ]
+}

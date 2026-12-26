@@ -1,0 +1,20 @@
+{
+  "name": "quickad",
+  "version": "1.0.0",
+  "description": "QuickAD — Ultra-fast Edge DNS-over-HTTPS (DoH) Ad-Blocker powered by Zero-Copy 64-bit Binary Indexing, Deep CNAME Cloaking Inspection, and HaGeZi Blocklists.",
+  "type": "module",
+  "scripts": {
+    "build:lists": "node scripts/build-blocklist.mjs",
+    "dev": "wrangler dev",
+    "deploy": "npm run build:lists && wrangler deploy",
+    "local": "node scripts/local-server.mjs",
+    "test": "node test/quickad.test.mjs",
+    "bench": "node test/bench.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^3.99.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

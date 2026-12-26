@@ -1,0 +1,37 @@
+{
+  "name": "QuickAD",
+  "profile": "pro.mini + tif.mini",
+  "sources": [
+    {
+      "id": "hagezi-pro-mini",
+      "name": "HaGeZi Multi PRO Mini",
+      "description": "Ads, trackers, metrics, telemetry, pop-ups & scams (size-optimized for sub-millisecond Edge execution)",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.mini-onlydomains.txt"
+    },
+    {
+      "id": "hagezi-tif-mini",
+      "name": "HaGeZi Threat Intelligence Feeds Mini",
+      "description": "Live malware, phishing, ransomware & cryptojacking domains",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt"
+    }
+  ],
+  "customAllowlist": [
+    "apple.com",
+    "icloud.com",
+    "cloudflare-dns.com",
+    "github.com",
+    "raw.githubusercontent.com"
+  ],
+  "customBlocklist": [
+    "doubleclick.net",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "adservice.google.com",
+    "ads.tiktok.com",
+    "analytics.tiktok.com",
+    "pixel.facebook.com",
+    "telemetry.microsoft.com",
+    "ads.samsung.com",
+    "samsungads.com"
+  ]
+}
