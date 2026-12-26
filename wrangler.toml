@@ -8,12 +8,19 @@ enabled = true
 
 [[rules]]
 type = "Data"
-globs = ["**/*.bin"]
+globs = ["**/*.bfuse", "**/*.bin"]
+fallthrough = true
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
 fallthrough = true
 
 [vars]
 UPSTREAM_DOH = "https://cloudflare-dns.com/dns-query"
 BLOCK_MODE = "zero_ip"
 CNAME_INSPECTION = "true"
+EDGE_CACHE = "true"
+STRIP_ECS = "true"
 ALLOWLIST = ""
 CUSTOM_BLOCKLIST = ""

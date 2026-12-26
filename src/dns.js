@@ -1,6 +1,7 @@
-// QuickAD Zero-Dependency RFC 1035 / RFC 8484 Binary DNS Wire Engine
+// QuickAD v2.0 — Zero-Dependency RFC 1035 / RFC 8484 / RFC 7871 Binary DNS Wire Engine
 // Supports: A, AAAA, CNAME, HTTPS/SVCB, compression pointers, zero-IP blocking,
-// and Deep CNAME Cloaking extraction from upstream DNS wire responses.
+// Deep CNAME Cloaking extraction, Transaction ID rewriting for Edge Caching,
+// and EDNS Client-Subnet (ECS) privacy stripping.
 
 export const QTYPE = {
   A: 1,
@@ -8,13 +9,36 @@ export const QTYPE = {
   CNAME: 5,
   SOA: 6,
   PTR: 12,
+  HINFO: 13,
   MX: 15,
   TXT: 16,
   AAAA: 28,
   SRV: 33,
+  OPT: 41,
   SVCB: 64,
   HTTPS: 65,
+  ANY: 255,
 };
+
+const QTYPE_NAMES = {
+  1: "A",
+  2: "NS",
+  5: "CNAME",
+  6: "SOA",
+  12: "PTR",
+  13: "HINFO",
+  15: "MX",
+  16: "TXT",
+  28: "AAAA",
+  33: "SRV",
+  64: "SVCB",
+  65: "HTTPS",
+  255: "ANY",
+};
+
+export function qtypeToName(qtype) {
+  return QTYPE_NAMES[qtype] || `TYPE${qtype}`;
+}
 
 export function base64UrlDecode(str) {
   const normalized = str.replace(/-/g, "+").replace(/_/g, "/");
@@ -33,6 +57,20 @@ export function base64UrlEncode(bytes) {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * Rewrite the 16-bit DNS Transaction ID on a cached DNS wire response packet.
+ * @param {Uint8Array} packetBytes
+ * @param {number} txId
+ * @returns {Uint8Array}
+ */
+export function rewriteDnsTransactionId(packetBytes, txId) {
+  const copy = new Uint8Array(packetBytes.length);
+  copy.set(packetBytes);
+  copy[0] = (txId >>> 8) & 0xff;
+  copy[1] = txId & 0xff;
+  return copy;
 }
 
 /**
@@ -55,7 +93,6 @@ export function decodeName(buf, startOffset) {
       break;
     }
 
-    // Compression pointer (top 2 bits = 11)
     if ((len & 0xc0) === 0xc0) {
       if (offset + 1 >= buf.length) {
         throw new Error("Truncated DNS compression pointer");
@@ -73,7 +110,6 @@ export function decodeName(buf, startOffset) {
       continue;
     }
 
-    // Standard label (top 2 bits = 00)
     if ((len & 0xc0) !== 0) {
       throw new Error(`Unsupported DNS label type: 0x${len.toString(16)}`);
     }
@@ -108,9 +144,23 @@ export function parseDnsQuestion(buf) {
   const id = view.getUint16(0, false);
   const flags = view.getUint16(2, false);
   const qdcount = view.getUint16(4, false);
+  const ancount = view.getUint16(6, false);
+  const nscount = view.getUint16(8, false);
+  const arcount = view.getUint16(10, false);
 
   if (qdcount < 1) {
-    return { id, flags, qdcount, qname: "", qtype: 0, qclass: 0, questionEndOffset: 12 };
+    return {
+      id,
+      flags,
+      qdcount,
+      ancount,
+      nscount,
+      arcount,
+      qname: "",
+      qtype: 0,
+      qclass: 0,
+      questionEndOffset: 12,
+    };
   }
 
   const { name: qname, nextOffset } = decodeName(buf, 12);
@@ -125,6 +175,9 @@ export function parseDnsQuestion(buf) {
     id,
     flags,
     qdcount,
+    ancount,
+    nscount,
+    arcount,
     qname,
     qtype,
     qclass,
@@ -133,59 +186,130 @@ export function parseDnsQuestion(buf) {
 }
 
 /**
- * Construct a fast blocked DNS wire-format response.
- * - "zero_ip": returns 0.0.0.0 for A, :: for AAAA, NODATA for other types (fastest client abort).
- * - "nxdomain": returns RCODE=3 (NXDOMAIN).
+ * RFC 7871 EDNS Client-Subnet (Option Code 8) Privacy Stripper.
+ * Removes ECS options from EDNS0 OPT records before forwarding upstream so
+ * upstream resolvers never receive the client's IP prefix. Zero-copy if no ECS is present.
  *
  * @param {Uint8Array} queryBytes
- * @param {{ id: number, flags: number, qtype: number, qclass: number, questionEndOffset: number }} question
- * @param {"zero_ip" | "nxdomain"} [mode="zero_ip"]
+ * @param {{ qdcount: number, ancount: number, nscount: number, arcount: number, questionEndOffset: number }} question
  * @returns {Uint8Array}
+ */
+export function stripEdnsClientSubnet(queryBytes, question) {
+  if (
+    question.qdcount !== 1 ||
+    question.ancount !== 0 ||
+    question.nscount !== 0 ||
+    question.arcount !== 1
+  ) {
+    return queryBytes;
+  }
+
+  const optOff = question.questionEndOffset;
+  // Minimal OPT record: 1 byte root (0x00) + 2 type (41) + 2 class + 4 ttl + 2 rdlen = 11 bytes
+  if (optOff + 11 > queryBytes.length || queryBytes[optOff] !== 0) {
+    return queryBytes;
+  }
+
+  const view = new DataView(queryBytes.buffer, queryBytes.byteOffset, queryBytes.byteLength);
+  const rtype = view.getUint16(optOff + 1, false);
+  if (rtype !== QTYPE.OPT) return queryBytes;
+
+  const rdlen = view.getUint16(optOff + 9, false);
+  const rdataStart = optOff + 11;
+  const rdataEnd = rdataStart + rdlen;
+  if (rdlen === 0 || rdataEnd > queryBytes.length) {
+    return queryBytes;
+  }
+
+  // Scan EDNS0 options for Option Code 8 (ECS)
+  let pos = rdataStart;
+  let foundEcs = false;
+  while (pos + 4 <= rdataEnd) {
+    const optCode = view.getUint16(pos, false);
+    const optLen = view.getUint16(pos + 2, false);
+    if (pos + 4 + optLen > rdataEnd) return queryBytes;
+    if (optCode === 8) {
+      foundEcs = true;
+      break;
+    }
+    pos += 4 + optLen;
+  }
+
+  if (!foundEcs) return queryBytes; // Zero allocation fast-path
+
+  // Rebuild packet keeping all non-ECS EDNS options
+  const keptChunks = [];
+  let newRdlen = 0;
+  pos = rdataStart;
+  while (pos + 4 <= rdataEnd) {
+    const optCode = view.getUint16(pos, false);
+    const optLen = view.getUint16(pos + 2, false);
+    if (pos + 4 + optLen > rdataEnd) break;
+    if (optCode !== 8) {
+      const slice = queryBytes.subarray(pos, pos + 4 + optLen);
+      keptChunks.push(slice);
+      newRdlen += slice.length;
+    }
+    pos += 4 + optLen;
+  }
+
+  const trailing = queryBytes.subarray(rdataEnd);
+  const out = new Uint8Array(rdataStart + newRdlen + trailing.length);
+  out.set(queryBytes.subarray(0, rdataStart), 0);
+  const outView = new DataView(out.buffer);
+  outView.setUint16(optOff + 9, newRdlen, false);
+
+  let writeOff = rdataStart;
+  for (const chunk of keptChunks) {
+    out.set(chunk, writeOff);
+    writeOff += chunk.length;
+  }
+  if (trailing.length > 0) {
+    out.set(trailing, writeOff);
+  }
+  return out;
+}
+
+/**
+ * Construct a fast blocked DNS wire-format response.
+ * - "zero_ip": returns 0.0.0.0 for A, :: for AAAA, NODATA for other types.
+ * - "nxdomain": returns RCODE=3 (NXDOMAIN).
  */
 export function buildBlockedResponse(queryBytes, question, mode = "zero_ip") {
   const qSection = queryBytes.subarray(12, question.questionEndOffset);
-  const rdBit = question.flags & 0x0100; // Preserve RD
+  const rdBit = question.flags & 0x0100;
 
   if (mode === "nxdomain") {
     const out = new Uint8Array(12 + qSection.length);
     const view = new DataView(out.buffer);
     view.setUint16(0, question.id, false);
-    // QR=1 (0x8000), RA=1 (0x0080), RCODE=3 (NXDOMAIN)
     view.setUint16(2, 0x8083 | rdBit, false);
-    view.setUint16(4, 1, false); // QDCOUNT
-    view.setUint16(6, 0, false); // ANCOUNT
-    view.setUint16(8, 0, false); // NSCOUNT
-    view.setUint16(10, 0, false); // ARCOUNT
+    view.setUint16(4, 1, false);
     out.set(qSection, 12);
     return out;
   }
 
-  // Zero-IP mode: A -> 0.0.0.0 (4 bytes), AAAA -> :: (16 bytes), others -> NODATA (0 answers)
   const isA = question.qtype === QTYPE.A;
   const isAAAA = question.qtype === QTYPE.AAAA;
   const rdataLen = isA ? 4 : isAAAA ? 16 : 0;
-  const answerLen = rdataLen > 0 ? 12 + rdataLen : 0; // 2 (ptr) + 2 (type) + 2 (class) + 4 (ttl) + 2 (rdlen) + rdata
+  const answerLen = rdataLen > 0 ? 12 + rdataLen : 0;
 
   const out = new Uint8Array(12 + qSection.length + answerLen);
   const view = new DataView(out.buffer);
 
   view.setUint16(0, question.id, false);
-  // QR=1 (0x8000), RA=1 (0x0080), RCODE=0 (NOERROR)
   view.setUint16(2, 0x8080 | rdBit, false);
-  view.setUint16(4, 1, false); // QDCOUNT
-  view.setUint16(6, answerLen > 0 ? 1 : 0, false); // ANCOUNT
-  view.setUint16(8, 0, false); // NSCOUNT
-  view.setUint16(10, 0, false); // ARCOUNT
+  view.setUint16(4, 1, false);
+  view.setUint16(6, answerLen > 0 ? 1 : 0, false);
   out.set(qSection, 12);
 
   if (answerLen > 0) {
     const ansOff = 12 + qSection.length;
-    view.setUint16(ansOff, 0xc00c, false); // Pointer to qname at offset 12
+    view.setUint16(ansOff, 0xc00c, false);
     view.setUint16(ansOff + 2, question.qtype, false);
     view.setUint16(ansOff + 4, question.qclass || 1, false);
-    view.setUint32(ansOff + 6, 60, false); // 60s TTL
+    view.setUint32(ansOff + 6, 60, false);
     view.setUint16(ansOff + 10, rdataLen, false);
-    // Remaining rdata bytes are already 0 (0.0.0.0 or ::)
   }
 
   return out;
@@ -194,8 +318,6 @@ export function buildBlockedResponse(queryBytes, question, mode = "zero_ip") {
 /**
  * Inspect an upstream DNS wire-format response to extract all CNAME targets
  * (for Deep CNAME Cloaking protection) and minimum answer TTL.
- * @param {Uint8Array} buf
- * @returns {{ cnames: string[], minTtl: number, rcode: number, answerCount: number }}
  */
 export function inspectDnsResponse(buf) {
   if (!(buf instanceof Uint8Array) || buf.length < 12) {
@@ -210,7 +332,6 @@ export function inspectDnsResponse(buf) {
 
   let offset = 12;
 
-  // Skip questions
   for (let i = 0; i < qdcount; i++) {
     const { nextOffset } = decodeName(buf, offset);
     offset = nextOffset + 4;
@@ -221,7 +342,6 @@ export function inspectDnsResponse(buf) {
   let minTtl = 300;
   let sawTtl = false;
 
-  // Walk answer resource records
   for (let i = 0; i < ancount; i++) {
     if (offset >= buf.length) break;
     const { nextOffset } = decodeName(buf, offset);
@@ -260,16 +380,12 @@ export function inspectDnsResponse(buf) {
 }
 
 /**
- * Build a minimal RFC 1035 DNS wire-format query for testing / live API checks.
- * @param {string} domain
- * @param {number} [qtype=1]
- * @param {number} [id=0x1337]
- * @returns {Uint8Array}
+ * Build a minimal RFC 1035 DNS wire-format query.
  */
 export function buildDnsQuery(domain, qtype = QTYPE.A, id = 0x1337) {
   const clean = domain.trim().toLowerCase().replace(/\.+$/, "");
   const labels = clean ? clean.split(".") : [];
-  let qnameLen = 1; // null terminator
+  let qnameLen = 1;
   for (const label of labels) {
     qnameLen += 1 + label.length;
   }
@@ -277,8 +393,8 @@ export function buildDnsQuery(domain, qtype = QTYPE.A, id = 0x1337) {
   const buf = new Uint8Array(12 + qnameLen + 4);
   const view = new DataView(buf.buffer);
   view.setUint16(0, id, false);
-  view.setUint16(2, 0x0100, false); // RD=1
-  view.setUint16(4, 1, false); // QDCOUNT=1
+  view.setUint16(2, 0x0100, false);
+  view.setUint16(4, 1, false);
 
   let off = 12;
   for (const label of labels) {
@@ -287,8 +403,8 @@ export function buildDnsQuery(domain, qtype = QTYPE.A, id = 0x1337) {
       buf[off++] = label.charCodeAt(i);
     }
   }
-  buf[off++] = 0; // root label
+  buf[off++] = 0;
   view.setUint16(off, qtype, false);
-  view.setUint16(off + 2, 1, false); // IN
+  view.setUint16(off + 2, 1, false);
   return buf;
 }

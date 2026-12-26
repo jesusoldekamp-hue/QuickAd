@@ -1,28 +1,29 @@
 #!/usr/bin/env node
 /**
- * QuickAD Local Node.js Server
- * Runs the exact same Cloudflare Workers QuickAD engine locally on http://127.0.0.1:8787
- * using Node.js 22 native HTTP + zero-copy BigUint64Array binary blocklist.
+ * QuickAD v2.0 Local Node.js Server
+ * Runs the identical Cloudflare Workers `#![no_std]` Rust -> WebAssembly
+ * Binary Fuse 16 engine locally on http://127.0.0.1:8787.
  */
 
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createWasmFuseMatcher } from "../src/hash.js";
 import { createQuickADHandler } from "../src/engine.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-const BIN_PATH = path.join(ROOT, "src", "data", "blocklist.bin");
+const WASM_PATH = path.join(ROOT, "src", "wasm", "quickad_engine.wasm");
+const BFUSE_PATH = path.join(ROOT, "src", "data", "blocklist.bfuse");
 const META_PATH = path.join(ROOT, "src", "data", "meta.json");
 
-const rawBuf = fs.readFileSync(BIN_PATH);
-const aligned = new Uint8Array(rawBuf.length);
-aligned.set(rawBuf);
-const blockIndex = new BigUint64Array(aligned.buffer);
+const wasmModule = new WebAssembly.Module(fs.readFileSync(WASM_PATH));
+const filterBytes = fs.readFileSync(BFUSE_PATH);
 const meta = JSON.parse(fs.readFileSync(META_PATH, "utf8"));
 
-const handler = createQuickADHandler({ blockIndex, meta });
+const fuseMatcher = createWasmFuseMatcher(wasmModule, filterBytes);
+const handler = createQuickADHandler({ fuseMatcher, meta });
 const PORT = Number(process.env.PORT || 8787);
 
 const server = http.createServer(async (req, res) => {
@@ -50,8 +51,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`⚡ QuickAD Local Server running at http://127.0.0.1:${PORT}`);
-  console.log(`   • Indexed domains : ${blockIndex.length.toLocaleString()} (${meta.binaryMB} MB zero-copy)`);
+  console.log(`⚡ QuickAD v2.0 (Rust WASM BinaryFuse16) running at http://127.0.0.1:${PORT}`);
+  console.log(`   • Protected rules : ${(meta.domainCount || 0).toLocaleString()} domains (${meta.binaryMB} MB)`);
   console.log(`   • DoH Endpoint    : http://127.0.0.1:${PORT}/dns-query`);
   console.log(`   • Apple Profile   : http://127.0.0.1:${PORT}/apple.mobileconfig`);
 });

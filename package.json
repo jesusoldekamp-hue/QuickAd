@@ -1,9 +1,10 @@
 {
   "name": "quickad",
-  "version": "1.0.0",
-  "description": "QuickAD — Ultra-fast Edge DNS-over-HTTPS (DoH) Ad-Blocker powered by Zero-Copy 64-bit Binary Indexing, Deep CNAME Cloaking Inspection, and HaGeZi Blocklists.",
+  "version": "2.0.0",
+  "description": "QuickAD v2.0 — #![no_std] Rust -> WebAssembly O(1) Binary Fuse 16 Edge DNS-over-HTTPS Blocker (1.07M+ HaGeZi domains, Edge Cache, CNAME & ECS Privacy Shield).",
   "type": "module",
   "scripts": {
+    "build:wasm": "cargo build --manifest-path rust-engine/Cargo.toml --target wasm32-unknown-unknown --release && cp rust-engine/target/wasm32-unknown-unknown/release/quickad_engine.wasm src/wasm/quickad_engine.wasm",
     "build:lists": "node scripts/build-blocklist.mjs",
     "dev": "wrangler dev",
     "deploy": "npm run build:lists && wrangler deploy",

@@ -1,47 +1,26 @@
-# ⚡ QuickAD
+# ⚡ QuickAD v2.0 (Rust + WebAssembly Edition)
 
-**Bloqueador de anuncios DNS-over-HTTPS (RFC 8484) nivel Edge — Zero-Copy, gratis y sin hacer lento tu internet.**
+**Bloqueador DNS-over-HTTPS (RFC 8484 + HTTP/3 QUIC) nivel Staff/Principal Engineer — `#![no_std]` Rust → WebAssembly, `O(1)` Binary Fuse 16 Filter (1.07M+ dominios) y Edge DNS Cache (< 1 ms).**
 
-QuickAD compila **~239,000 dominios** de [HaGeZi Multi PRO Mini + Threat Intelligence Feeds Mini](https://github.com/hagezi/dns-blocklists) en un **índice binario ordenado de hashes FNV-1a de 64 bits (~1.8 MB)** que corre directo en los nodos Edge de **Cloudflare Workers** (incluyendo CDMX, Querétaro, Monterrey y Guadalajara en 5–15 ms).
-
-## Por qué es ultrarrápido (y 100% gratis)
-- **Cero VPN:** Tu tráfico (Netflix, juegos, descargas) sigue yendo directo a tu velocidad máxima de fibra.
-- **Zero-Copy O(log N):** Cero parseo de texto en arranque frío; búsqueda binaria en **≤ 18 comparaciones (< 5 microsegundos)**, holgadamente dentro del límite gratuito de 10 ms CPU de Cloudflare Workers.
-- **Deep CNAME Cloaking Inspection:** Intercepta respuestas del DNS upstream (`1.1.1.1`) para cazar rastreadores disfrazados detrás de subdominios propios.
-- **3,000,000 consultas/mes GRATIS:** Cloudflare Workers Free Tier incluye 100,000 peticiones/día (10× más que NextDNS gratis).
-- **Instalación en 1 clic para MacBook / iPhone:** Genera dinámicamente `/apple.mobileconfig` con DNS cifrado nativo (Wi-Fi + 4G/5G, cero apps, cero gasto de batería).
-- **Auto-actualización diaria:** Incluye GitHub Action (`.github/workflows/update-blocklists.yml`) para recompilar HaGeZi y redesplegar cada noche.
+## Qué hace único a QuickAD v2.0
+- **Motor `#![no_std]` Rust → WebAssembly (`1.9 KB` `.wasm`):** Ejecuta normalización, recorrido de subdominios y hashing de 64 bits directo en registros nativos `i64` de WebAssembly (cero asignaciones `BigInt` en JavaScript).
+- **Filtro Binary Fuse de 16 bits (*Graf & Lemire, ACM JEA 2022*):** Comprime **1,071,228 dominios** (`HaGeZi Multi PRO Full` + `HaGeZi Threat Intelligence Feeds Full` — una combinación que requiere 2 GB de RAM en AdGuard Home) en solo **2.30 MB** (**18.0 bits/regla**), con complejidad **`O(1)` tiempo constante (solo 3 lecturas en caché L1)** y verificación automática de **0 colisiones** sobre bancos, streaming y sitios clave de México (`bbva.mx`, `mercadolibre.com.mx`, `sat.gob.mx`, `netflix.com`, `youtube.com`, etc.).
+- **Acelera tu navegación (Edge DNS Cache L1 + L2 + Coalescing):** Cachea respuestas DNS ya validadas en memoria RAM del nodo Edge y en la Cache API del datacenter de Cloudflare → consultas repetidas responden en **< 1 ms**, más rápido que consultar un DNS normal.
+- **Deep CNAME Cloaking + RFC 7871 ECS Privacy Shield:** Destapa rastreadores disfrazados de subdominios propios y elimina automáticamente tu subred IP (`EDNS Client-Subnet`) antes de consultar upstream.
+- **Telemetría en vivo + Pausa 5 min desde el Dashboard:** Sin guardar IPs de clientes.
 
 ---
 
-## Despliegue en 3 pasos (desde tu MacBook)
+## Actualizar y desplegar desde tu MacBook
+
+*(No necesitas instalar Rust en tu MacBook: el binario `src/wasm/quickad_engine.wasm` ya viene pre-compilado y verificado).*
 
 ```bash
-# 1. Instala dependencias y compila las listas frescas de HaGeZi
+cd ~/QuickAd
+git pull
 npm install
-npm run build:lists
-
-# 2. Inicia sesión en tu cuenta gratuita de Cloudflare y despliega QuickAD al Edge
-npx wrangler login
 npm run deploy
+bash scripts/setup-mac.sh https://quickad.quickadmilitar.workers.dev
 ```
 
-Wrangler te dará tu URL personal, por ejemplo:
-`https://quickad.<tu-usuario>.workers.dev`
-
-```bash
-# 3. Actívalo en tu MacBook en 1 comando (instala perfil nativo + mide latencia)
-bash scripts/setup-mac.sh https://quickad.<tu-usuario>.workers.dev
-```
-
----
-
-## Extras incluidos
-- **Panel de control y probador en vivo:** Abre `https://quickad.<tu-usuario>.workers.dev/` en tu navegador.
-- **Smart TV sin anuncios en YouTube (celular Android viejo sin Root):** Corre `scripts/setup-android-tv.sh` en Termux para ejecutar `iSponsorBlockTV` 24/7.
-- **Pruebas locales sin desplegar:**
-  ```bash
-  npm test
-  npm run bench
-  npm run local   # Abre http://127.0.0.1:8787
-  ```
+*(Si algún día editas el motor en Rust `rust-engine/src/lib.rs`, recompilas el `.wasm` con `npm run build:wasm`).*

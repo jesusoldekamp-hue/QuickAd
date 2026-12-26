@@ -1,35 +1,46 @@
 {
   "name": "QuickAD",
-  "profile": "pro.mini + tif.mini",
-  "domainCount": 239447,
-  "binaryBytes": 1915576,
-  "binaryMB": 1.83,
-  "maxBinarySearchSteps": 18,
-  "hashAlgorithm": "FNV-1a-64",
-  "sha256Prefix": "b9de7f1ad63e5f27",
-  "builtAt": "2026-12-26T20:43:24.472Z",
-  "buildMs": 1308,
+  "version": "2.0.0",
+  "engine": "Rust (#![no_std]) -> WebAssembly + BinaryFuse16 O(1)",
+  "profile": "HaGeZi Multi PRO (Full) + Threat Intelligence Feeds (Full)",
+  "domainCount": 1071228,
+  "effectiveRuleCount": 1070403,
+  "prunedSubdomains": 825,
+  "binaryBytes": 2408480,
+  "binaryMB": 2.3,
+  "bitsPerRule": 18,
+  "lookupComplexity": "O(1) — 3 L1-cached reads",
+  "maxBinarySearchSteps": 3,
+  "hashAlgorithm": "FNV-1a-64 + SplitMix64 + BinaryFuse16",
+  "peelAttempts": 1,
+  "protectedSafeCount": 55,
+  "sha256Prefix": "06f19f183df3ca91",
+  "builtAt": "2026-12-26T21:04:43.584Z",
+  "buildMs": 4965,
   "sources": [
     {
-      "id": "hagezi-pro-mini",
-      "name": "HaGeZi Multi PRO Mini",
-      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.mini-onlydomains.txt",
-      "addedDomains": 124107,
+      "id": "hagezi-pro-full",
+      "name": "HaGeZi Multi PRO (Full)",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
+      "addedDomains": 241370,
       "status": "ok"
     },
     {
-      "id": "hagezi-tif-mini",
-      "name": "HaGeZi Threat Intelligence Feeds Mini",
-      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt",
-      "addedDomains": 115336,
+      "id": "hagezi-tif-full",
+      "name": "HaGeZi Threat Intelligence Feeds (Full)",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif-onlydomains.txt",
+      "addedDomains": 829854,
       "status": "ok"
     }
   ],
   "defaultAllowlist": [
     "apple.com",
     "icloud.com",
+    "mzstatic.com",
     "cloudflare-dns.com",
+    "cloudflare.com",
+    "workers.dev",
     "github.com",
-    "raw.githubusercontent.com"
+    "githubusercontent.com"
   ]
 }

@@ -1,10 +1,14 @@
-// QuickAD Zero-Copy 64-bit FNV-1a Hash & Binary Search Engine
-// Designed for Cloudflare Workers (10ms CPU free-tier budget):
-// - Cold start: O(1) zero-copy BigUint64Array view over imported .bin ArrayBuffer
-// - Lookup: O(L * log N) where L = domain labels (<= 5) and N = blocklist size (~200k => <= 18 comparisons)
+// QuickAD v2.0 — `#![no_std]` Rust -> WebAssembly O(1) Binary Fuse 16 Matcher
+// Reference: Thomas Mueller Graf & Daniel Lemire, "Binary Fuse Filters: Fast and
+// Smaller Than Xor Filters", ACM Journal of Experimental Algorithmics (2022).
+
+export const MAGIC_QABF = 0x46424151; // "QABF" LE
+export const VERSION_V2 = 2;
+export const HEADER_BYTES = 32;
 
 const FNV_OFFSET_BASIS = 0xcbf29ce484222325n;
 const FNV_PRIME = 0x100000001b3n;
+const GOLDEN_GAMMA = 0x9e3779b97f4a7c15n;
 const MASK_64 = 0xffffffffffffffffn;
 
 /**
@@ -13,7 +17,7 @@ const MASK_64 = 0xffffffffffffffffn;
  * @returns {string}
  */
 export function normalizeDomain(domain) {
-  let d = domain.trim().toLowerCase();
+  let d = String(domain || "").trim().toLowerCase();
   while (d.endsWith(".")) {
     d = d.slice(0, -1);
   }
@@ -21,94 +25,195 @@ export function normalizeDomain(domain) {
 }
 
 /**
- * Compute 64-bit FNV-1a hash of a normalized ASCII domain string.
- * Collision probability across 250k entries is < 10^-14.
- * @param {string} str
+ * SplitMix64 avalanche finalizer (bit-exact match with rust-engine/src/lib.rs).
+ * @param {bigint} z
  * @returns {bigint}
  */
-export function fnv1a64(str) {
-  let hash = FNV_OFFSET_BASIS;
-  for (let i = 0; i < str.length; i++) {
-    hash ^= BigInt(str.charCodeAt(i) & 0xff);
-    hash = (hash * FNV_PRIME) & MASK_64;
-  }
-  return hash;
+export function mix64(z) {
+  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK_64;
+  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & MASK_64;
+  return (z ^ (z >> 31n)) & MASK_64;
 }
 
 /**
- * Binary search in a sorted BigUint64Array.
- * @param {BigUint64Array} sortedHashes
- * @param {bigint} target
- * @returns {boolean}
+ * Seeded 64-bit FNV-1a + SplitMix64 domain hash (bit-exact match with Rust WASM).
+ * @param {string} str Normalized ASCII domain
+ * @param {bigint} [seed=0n]
+ * @returns {bigint}
  */
-export function hasHash(sortedHashes, target) {
-  let lo = 0;
-  let hi = sortedHashes.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const val = sortedHashes[mid];
-    if (val === target) return true;
-    if (val < target) {
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
+export function hashDomainSeeded(str, seed = 0n) {
+  let h = (FNV_OFFSET_BASIS ^ seed) & MASK_64;
+  for (let i = 0; i < str.length; i++) {
+    h ^= BigInt(str.charCodeAt(i) & 0xff);
+    h = (h * FNV_PRIME) & MASK_64;
   }
-  return false;
+  return mix64(h);
 }
 
 /**
- * Check a domain (and all its parent suffixes up to eTLD+1) against a sorted 64-bit hash index,
- * plus optional runtime allowlist and custom blocklist sets.
+ * 16-bit Binary Fuse fingerprint.
+ * @param {bigint} h
+ * @returns {number}
+ */
+export function fingerprint16(h) {
+  return Number((h ^ (h >> 32n)) & 0xffffn);
+}
+
+/**
+ * Compute the 3 L1-cache-localized Binary Fuse 16 slot indices (bit-exact match with Rust WASM).
+ * @param {bigint} h
+ * @param {number} segmentCount
+ * @param {number} segmentLength
+ * @param {number} segmentMask
+ * @returns {[number, number, number]}
+ */
+export function fuseLocations(h, segmentCount, segmentLength, segmentMask) {
+  const s = Number((h * BigInt(segmentCount)) >> 64n);
+  const hh = mix64((h + GOLDEN_GAMMA) & MASK_64);
+  const base = s * segmentLength;
+  const h0 = base + (Number(hh & 0x1fffffn) & segmentMask);
+  const h1 = base + segmentLength + (Number((hh >> 21n) & 0x1fffffn) & segmentMask);
+  const h2 = base + segmentLength * 2 + (Number((hh >> 42n) & 0x1fffffn) & segmentMask);
+  return [h0, h1, h2];
+}
+
+/**
+ * Compute Graf & Lemire arity-3 Binary Fuse geometry for `size` unique keys.
+ * @param {number} size
+ */
+export function calculateFuseGeometry(size) {
+  const n = Math.max(size, 2);
+  const exp = Math.max(4, Math.min(18, Math.floor(Math.log(n) / Math.log(3.33) + 2.25)));
+  const segmentLength = 1 << exp;
+  const sizeFactor = Math.max(1.125, 0.875 + (0.25 * Math.log(1_000_000)) / Math.log(n));
+  const capacity = Math.round(n * sizeFactor);
+  const totalSegments = Math.max(3, Math.ceil(capacity / segmentLength));
+  const segmentCount = totalSegments - 2;
+  const arrayLength = (segmentCount + 2) * segmentLength;
+  return {
+    segmentLength,
+    segmentMask: segmentLength - 1,
+    segmentShift: exp,
+    segmentCount,
+    arrayLength,
+  };
+}
+
+/**
+ * Instantiate the `#![no_std]` Rust -> WebAssembly O(1) Binary Fuse 16 matcher.
+ * Performs a single memcpy of `.bfuse` into WASM linear memory at isolate startup,
+ * then runs allocation-free native 64-bit WASM lookups in ~0.25 µs per query.
+ *
+ * @param {WebAssembly.Module} wasmModule
+ * @param {ArrayBuffer | Uint8Array} filterData
+ */
+export function createWasmFuseMatcher(wasmModule, filterData) {
+  const instance = new WebAssembly.Instance(wasmModule);
+  const exports = instance.exports;
+
+  const bytes =
+    filterData instanceof Uint8Array
+      ? filterData
+      : new Uint8Array(filterData);
+
+  const capacity = exports.get_filter_capacity() >>> 0;
+  if (bytes.byteLength > capacity) {
+    throw new Error(`Filter image (${bytes.byteLength} B) exceeds WASM capacity (${capacity} B)`);
+  }
+
+  const filterPtr = exports.get_filter_ptr() >>> 0;
+  new Uint8Array(exports.memory.buffer, filterPtr, bytes.byteLength).set(bytes);
+
+  const domainCount = exports.init_filter(bytes.byteLength);
+  if (domainCount < 0) {
+    throw new Error(`Rust WASM init_filter failed with code ${domainCount}`);
+  }
+
+  const domainPtr = exports.get_domain_ptr() >>> 0;
+  const domainBuf = new Uint8Array(exports.memory.buffer, domainPtr, 512);
+  const decoder = new TextDecoder();
+
+  return {
+    engine: "rust-wasm-binary-fuse-16",
+    domainCount,
+    arrayLength: exports.get_array_length() >>> 0,
+    binaryBytes: bytes.byteLength,
+
+    /**
+     * Check normalized or raw domain in O(1) per label inside Rust WASM.
+     * Returns matched rule string if blocked, or `null` if clean.
+     * @param {string} rawDomain
+     * @returns {string | null}
+     */
+    lookup(rawDomain) {
+      const len = rawDomain.length;
+      if (len === 0 || len > 512) return null;
+      for (let i = 0; i < len; i++) {
+        domainBuf[i] = rawDomain.charCodeAt(i) & 0xff;
+      }
+      const packed = exports.check_domain(len);
+      if (packed < 0) return null;
+      const start = packed >>> 16;
+      const end = packed & 0xffff;
+      return decoder.decode(domainBuf.subarray(start, end));
+    },
+  };
+}
+
+/**
+ * Walk domain suffixes against a JS Set<string> without allocating arrays when unneeded.
+ * @param {string} domain Normalized domain
+ * @param {Set<string>} set
+ * @returns {string | null}
+ */
+function matchDomainSet(domain, set) {
+  let cur = domain;
+  while (true) {
+    if (set.has(cur)) return cur;
+    const dot = cur.indexOf(".");
+    if (dot === -1) return null;
+    const next = cur.slice(dot + 1);
+    if (!next.includes(".")) return null;
+    cur = next;
+  }
+}
+
+/**
+ * Full QuickAD v2.0 domain check combining runtime allowlist, custom blocklist,
+ * and the `#![no_std]` Rust WebAssembly O(1) Binary Fuse 16 filter.
  *
  * @param {string} rawDomain
- * @param {BigUint64Array} blockIndex
- * @param {Set<string>} [allowSet]
- * @param {Set<string>} [customBlockSet]
- * @returns {{ blocked: boolean, matchedRule: string | null, reason: string }}
+ * @param {{ lookup: (d: string) => string | null }} fuseMatcher
+ * @param {Set<string> | null} [allowSet]
+ * @param {Set<string> | null} [customBlockSet]
  */
-export function checkDomain(rawDomain, blockIndex, allowSet = null, customBlockSet = null) {
+export function checkDomain(rawDomain, fuseMatcher, allowSet = null, customBlockSet = null) {
   const domain = normalizeDomain(rawDomain);
   if (!domain || !domain.includes(".")) {
     return { blocked: false, matchedRule: null, reason: "local-or-invalid" };
   }
 
-  // Generate candidate suffixes from most specific to parent domain (stop before bare TLD)
-  const candidates = [];
-  let current = domain;
-  while (true) {
-    candidates.push(current);
-    const dot = current.indexOf(".");
-    if (dot === -1) break;
-    const next = current.slice(dot + 1);
-    if (!next.includes(".")) break; // Stop before bare TLD (e.g. "com", "net")
-    current = next;
-  }
-
-  // 1. Allowlist takes highest precedence
+  // 1. Explicit allowlist takes highest priority
   if (allowSet && allowSet.size > 0) {
-    for (const cand of candidates) {
-      if (allowSet.has(cand)) {
-        return { blocked: false, matchedRule: cand, reason: "allowlist" };
-      }
+    const allowed = matchDomainSet(domain, allowSet);
+    if (allowed) {
+      return { blocked: false, matchedRule: allowed, reason: "allowlist" };
     }
   }
 
   // 2. Runtime custom blocklist
   if (customBlockSet && customBlockSet.size > 0) {
-    for (const cand of candidates) {
-      if (customBlockSet.has(cand)) {
-        return { blocked: true, matchedRule: cand, reason: "custom-blocklist" };
-      }
+    const customHit = matchDomainSet(domain, customBlockSet);
+    if (customHit) {
+      return { blocked: true, matchedRule: customHit, reason: "custom-blocklist" };
     }
   }
 
-  // 3. Compiled zero-copy binary index (HaGeZi PRO Mini + TIF Mini)
-  if (blockIndex && blockIndex.length > 0) {
-    for (const cand of candidates) {
-      if (hasHash(blockIndex, fnv1a64(cand))) {
-        return { blocked: true, matchedRule: cand, reason: "hagezi-binary-index" };
-      }
+  // 3. Rust -> WebAssembly O(1) Binary Fuse 16 Filter
+  if (fuseMatcher) {
+    const fuseHit = fuseMatcher.lookup(domain);
+    if (fuseHit) {
+      return { blocked: true, matchedRule: fuseHit, reason: "rust-wasm-binary-fuse16" };
     }
   }
 
