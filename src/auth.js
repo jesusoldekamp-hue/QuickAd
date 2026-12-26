@@ -192,10 +192,12 @@ export async function authenticateAdminRequest(request, env, { requireCsrfCheck 
       const url = new URL(request.url);
       const origin = request.headers.get("Origin");
       const secFetchSite = request.headers.get("Sec-Fetch-Site");
-      const sameOriginHeader = origin ? origin === url.origin : true;
-      const sameSiteFetch = !secFetchSite || secFetchSite === "same-origin" || secFetchSite === "none";
+      // Fail-closed: cookie-authenticated mutations MUST present an exact same-origin Origin header
+      // and must NEVER come from sibling *.workers.dev subdomains (`same-site`) or cross-site origins.
+      const sameOriginHeader = Boolean(origin) && origin === url.origin;
+      const sameSiteFetch = !secFetchSite || secFetchSite === "same-origin";
       if (!sameOriginHeader || !sameSiteFetch) {
-        return { ok: false, status: 403, reason: "Cross-origin mutation rejected (CSRF)" };
+        return { ok: false, status: 403, reason: "Cross-origin mutation rejected (CSRF fail-closed)" };
       }
     }
 

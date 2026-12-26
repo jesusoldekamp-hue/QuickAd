@@ -39,3 +39,12 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy --config wrangler.admin.toml
+
+      - name: Post-Deploy Smoke Verification (Health + Mobileconfig Guard)
+        run: |
+          curl -fsS https://quickad.quickadmilitar.workers.dev/health
+          curl -fsS https://quickad.quickadmilitar.workers.dev/apple.mobileconfig > /tmp/ci-check.mobileconfig
+          if grep -qE "ServerAddresses|1\.1\.1\.1" /tmp/ci-check.mobileconfig; then
+            echo "ERROR: ServerAddresses/1.1.1.1 leaked into /apple.mobileconfig"
+            exit 1
+          fi

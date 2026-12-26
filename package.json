@@ -13,6 +13,7 @@
     "deploy:all": "wrangler deploy && wrangler deploy --config wrangler.admin.toml",
     "deploy:fresh": "npm run build:lists && npm run deploy:all",
     "local": "node scripts/local-server.mjs",
+    "local:dns": "node scripts/local-dns.mjs",
     "test": "node test/quickad.test.mjs",
     "bench": "node test/bench.mjs",
     "audit": "node --expose-gc scripts/audit-baseline.mjs"

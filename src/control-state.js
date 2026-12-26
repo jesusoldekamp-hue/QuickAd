@@ -1,6 +1,8 @@
-// QuickAD v3.0 — Shared Control State (Pause & Dynamic Allowlist)
+// QuickAD v3.1 — Shared Control State (Pause, Dynamic Allowlist & Global Cache Epoch)
 // Persisted in Cloudflare KV (`QUICKAD_CONTROL`) by `quickad-admin` and
-// synced asynchronously (0ms hot-path overhead) + via Service Binding RPC to `quickad`.
+// synced asynchronously (0ms hot-path overhead, 60s cadence matching KV propagation)
+// + via Service Binding RPC to `quickad`.
+// Incrementing `cacheEpoch` invalidates BOTH L1 RAM and L2 Cache API globally across all isolates.
 
 import { normalizeDomain } from "./hash.js";
 
@@ -10,6 +12,7 @@ export const MAX_DYNAMIC_ALLOWLIST = 500;
 export function createDefaultControlState() {
   return {
     version: 0,
+    cacheEpoch: 0,
     pausedUntilMs: 0,
     dynamicAllowlist: [],
     updatedAt: null,
@@ -24,6 +27,9 @@ export function sanitizeControlState(raw) {
     return createDefaultControlState();
   }
   const version = Number.isFinite(Number(raw.version)) ? Math.max(0, Math.floor(Number(raw.version))) : 0;
+  const cacheEpoch = Number.isFinite(Number(raw.cacheEpoch))
+    ? Math.max(0, Math.floor(Number(raw.cacheEpoch)))
+    : 0;
   const pausedUntilMs = Number.isFinite(Number(raw.pausedUntilMs))
     ? Math.max(0, Math.floor(Number(raw.pausedUntilMs)))
     : 0;
@@ -42,6 +48,7 @@ export function sanitizeControlState(raw) {
 
   return {
     version,
+    cacheEpoch,
     pausedUntilMs,
     dynamicAllowlist: cleanAllow,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : null,
@@ -88,16 +95,23 @@ export function mutateControlState(current, actionBody, nowMs = Date.now()) {
         return { ok: false, error: `Dynamic allowlist limit (${MAX_DYNAMIC_ALLOWLIST}) reached` };
       }
       next.dynamicAllowlist.push(d);
+      next.cacheEpoch += 1;
     }
   } else if (action === "unallow") {
     const d = normalizeDomain(actionBody.domain);
     if (!d) {
       return { ok: false, error: "Missing domain to remove" };
     }
+    const before = next.dynamicAllowlist.length;
     next.dynamicAllowlist = next.dynamicAllowlist.filter((item) => item !== d);
+    if (next.dynamicAllowlist.length !== before) {
+      next.cacheEpoch += 1;
+    }
   } else if (action === "flush_cache") {
-    // Does not mutate pause/allowlist; handled separately by caller
-    return { ok: true, state: next, mutated: false, flushCache: true };
+    next.cacheEpoch += 1;
+    next.version += 1;
+    next.updatedAt = new Date(nowMs).toISOString();
+    return { ok: true, state: next, mutated: true, flushCache: true };
   } else {
     return { ok: false, error: "Unknown action" };
   }

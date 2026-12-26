@@ -42,7 +42,8 @@ const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-
 
 async function fetchText(url) {
   const res = await fetch(url, {
-    headers: { "User-Agent": "QuickAD-Compiler/3.0" },
+    headers: { "User-Agent": "QuickAD-Compiler/3.2" },
+    signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${url}`);
@@ -225,6 +226,9 @@ async function main() {
     process.stdout.write(`↓ Fetching ${src.name}... `);
     const text = await fetchText(src.url);
     const added = parseDomains(text, rawDomains);
+    if (added === 0) {
+      throw new Error(`Guardrail tripped: source "${src.name}" returned 0 valid domains!`);
+    }
     console.log(`+${added.toLocaleString()} unique domains`);
     sourceStats.push({
       id: src.id,
@@ -256,6 +260,31 @@ async function main() {
     }
   }
   const prunedCount = totalRawUnique - effectiveDomains.length;
+
+  // Supply-chain guardrails: block truncated or anomalously exploded feeds before auto-deploy
+  const MIN_EFFECTIVE_RULES = Number(process.env.QUICKAD_MIN_RULES || 150_000);
+  const MAX_EFFECTIVE_RULES = Number(process.env.QUICKAD_MAX_RULES || 1_200_000);
+  if (effectiveDomains.length < MIN_EFFECTIVE_RULES || effectiveDomains.length > MAX_EFFECTIVE_RULES) {
+    throw new Error(
+      `Guardrail tripped: effective rule count ${effectiveDomains.length.toLocaleString()} outside safe bounds [${MIN_EFFECTIVE_RULES.toLocaleString()}..${MAX_EFFECTIVE_RULES.toLocaleString()}].`
+    );
+  }
+  if (fsSync.existsSync(META_PATH) && process.env.QUICKAD_ALLOW_LARGE_DELTA !== "1") {
+    try {
+      const prevMeta = JSON.parse(fsSync.readFileSync(META_PATH, "utf8"));
+      const prevCount = Number(prevMeta.effectiveRuleCount || 0);
+      if (prevCount >= MIN_EFFECTIVE_RULES) {
+        const deltaRatio = Math.abs(effectiveDomains.length - prevCount) / prevCount;
+        if (deltaRatio > 0.35) {
+          throw new Error(
+            `Guardrail tripped: rule count shifted by ${(deltaRatio * 100).toFixed(1)}% (${prevCount.toLocaleString()} -> ${effectiveDomains.length.toLocaleString()}). Set QUICKAD_ALLOW_LARGE_DELTA=1 to override.`
+          );
+        }
+      }
+    } catch (err) {
+      if (err.message.startsWith("Guardrail tripped")) throw err;
+    }
+  }
 
   console.log(
     `\n⚡ Total unique wildcard rules: ${totalRawUnique.toLocaleString()} ` +
@@ -308,8 +337,14 @@ async function main() {
   }
 
   await fs.mkdir(OUT_DIR, { recursive: true });
-  await fs.writeFile(BFUSE_PATH, buf);
-  await fs.writeFile(EXACT_PATH, exactBuilt.buffer);
+  const tmpSuffix = `.tmp.${process.pid}.${Date.now()}`;
+  const bfuseTmp = `${BFUSE_PATH}${tmpSuffix}`;
+  const exactTmp = `${EXACT_PATH}${tmpSuffix}`;
+  const metaTmp = `${META_PATH}${tmpSuffix}`;
+  await fs.writeFile(bfuseTmp, buf);
+  await fs.writeFile(exactTmp, exactBuilt.buffer);
+  await fs.rename(bfuseTmp, BFUSE_PATH);
+  await fs.rename(exactTmp, EXACT_PATH);
   await fs.rm(LEGACY_BIN_PATH, { force: true });
 
   const sha256 = crypto
@@ -326,8 +361,8 @@ async function main() {
 
   const meta = {
     name: config.name || "QuickAD",
-    version: "3.0.0",
-    engine: "Rust (#![no_std]) WASM BinaryFuse16 + QADX Exact Verifier",
+    version: "3.1.0",
+    engine: "Rust (#![no_std]) WASM BinaryFuse16 + QADX-v2 Front-Coded Exact Verifier",
     profile: config.profile,
     domainCount: totalRawUnique,
     effectiveRuleCount: effectiveDomains.length,
@@ -336,14 +371,15 @@ async function main() {
     binaryMB,
     exactBytes: exactBuilt.buffer.byteLength,
     exactMB,
+    exactFormat: "QADX-v2",
     exactBlockSize: exactBuilt.blockSize,
     exactBlockCount: exactBuilt.blockCount,
     totalDataMB,
     cloudflareUncompressedLimitMiB: 64,
     bitsPerRule: bitsPerDomain,
-    lookupComplexity: "Stage 1: O(1) BinaryFuse16 (~0.18 µs) -> Stage 2: Exact QADX (~1.2 µs only on hits)",
+    lookupComplexity: "Stage 1: O(1) BinaryFuse16 (~0.18 µs) -> Stage 2: Exact QADX-v2 (~1.2 µs only on hits)",
     falsePositiveRate: "0.000000% (exact byte-verified)",
-    hashAlgorithm: "FNV-1a-64 + SplitMix64 + BinaryFuse16 + QADX-v1 Exact",
+    hashAlgorithm: "FNV-1a-64 + SplitMix64 + BinaryFuse16 + QADX-v2 Exact",
     peelAttempts: attempt,
     protectedSafeCount: protectedSafe.length,
     sha256Prefix: sha256,
@@ -353,7 +389,8 @@ async function main() {
     defaultAllowlist: [...allowSet],
   };
 
-  await fs.writeFile(META_PATH, JSON.stringify(meta, null, 2) + "\n");
+  await fs.writeFile(metaTmp, JSON.stringify(meta, null, 2) + "\n");
+  await fs.rename(metaTmp, META_PATH);
 
   console.log(`\n✅ QuickAD v3.0 Two-Stage Index compiled in ${elapsedMs}ms!`);
   console.log(`   • Protected rules   : ${meta.domainCount.toLocaleString()} domains (${meta.effectiveRuleCount.toLocaleString()} minimal wildcards)`);

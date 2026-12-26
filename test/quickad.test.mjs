@@ -7,11 +7,15 @@ import { buildExactIndexBuffer, createExactIndex } from "../src/exact.js";
 import {
   QTYPE,
   base64UrlEncode,
+  buildBlockedResponse,
+  buildDnsErrorResponse,
   buildDnsQuery,
   decodeName,
   inspectDnsResponse,
   parseDnsQuestion,
+  rewriteCachedDnsPacket,
   stripEdnsClientSubnet,
+  truncateUdpResponse,
 } from "../src/dns.js";
 import { createQuickADResolver } from "../src/engine.js";
 import { createQuickADAdminHandler } from "../src/admin.js";
@@ -171,11 +175,11 @@ async function runTests() {
     console.log(`  ✓ ${name}`);
   };
 
-  console.log("⚡ Running QuickAD v3.0 (Privacy + Exact QADX + Prefetch/Fallback) Verification Suite...\n");
+  console.log("⚡ Running QuickAD v3.1 (Privacy + QADX-v2 Exact + Hardening) Verification Suite...\n");
 
-  await test("Stage 1 (BinaryFuse16) + Stage 2 (QADX Exact) load >500k domains cleanly", () => {
+  await test("Stage 1 (BinaryFuse16) + Stage 2 (QADX-v2 Exact) load >500k domains cleanly", () => {
     assert.equal(fuseMatcher.engine, "rust-wasm-binary-fuse-16");
-    assert.equal(exactIndex.format, "QADX-v1");
+    assert.equal(exactIndex.format, "QADX-v2");
     assert.ok(fuseMatcher.domainCount > 500_000);
     assert.ok(exactIndex.domainCount > 500_000);
     assert.equal(exactIndex.has("doubleclick.net"), true);
@@ -666,7 +670,246 @@ async function runTests() {
     assert.throws(() => decodeName(new Uint8Array([0xc0, 0x00]), 0), /loop/i);
   });
 
-  console.log(`\n✅ All ${passed} QuickAD v3.0 tests passed!`);
+  await test("Apple .mobileconfig omits ServerAddresses, adds VoWiFi/PrivateRelay exclusions & accurate copy", async () => {
+    const res = await resolver.handleRequest(
+      new Request("https://quickad.quickadmilitar.workers.dev/apple.mobileconfig"),
+      resolverEnv
+    );
+    assert.equal(res.status, 200);
+    const xml = await res.text();
+    assert.ok(xml.includes("<string>com.apple.dnsSettings.managed</string>"));
+    assert.ok(xml.includes("<string>https://quickad.quickadmilitar.workers.dev/dns-query</string>"));
+    assert.ok(xml.includes("<key>PayloadRemovalDisallowed</key>\n  <false/>"));
+    assert.ok(xml.includes("<string>3gppnetwork.org</string>"));
+    assert.ok(xml.includes("<string>mask.icloud.com</string>"));
+    assert.ok(xml.includes("<string>netcts.cdn-apple.com</string>"));
+    assert.equal(xml.includes("sub-15ms"), false, "Must not promise false sub-15ms Edge latency");
+    assert.equal(xml.includes("ServerAddresses"), false, "ServerAddresses must be omitted to avoid Cloudflare Error 1034 on 1.1.1.1");
+    assert.equal(xml.includes("1.1.1.1"), false, "1.1.1.1 must not be hardcoded for workers.dev ServerURL");
+  });
+
+  await test("v3.1 Hardening: 4KB POST DoS cap (413), QR=1/QDCOUNT=0 rejection (400), RFC 2308 SOA on HTTPS/NXDOMAIN", async () => {
+    // 1. Oversized POST > 4096 bytes rejected with HTTP 413 before exhausting memory
+    const bigRes = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: new Uint8Array(5000),
+      }),
+      resolverEnv
+    );
+    assert.equal(bigRes.status, 413);
+
+    // 2. Rejects QR=1 response packet and QDCOUNT=0 packet with HTTP 400
+    const respPacket = buildDnsQuery("apple.com", QTYPE.A, 0x1111);
+    respPacket[2] |= 0x80; // set QR=1
+    const rQr = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", { method: "POST", body: respPacket }),
+      resolverEnv
+    );
+    assert.equal(rQr.status, 400);
+
+    const emptyQ = new Uint8Array(12);
+    const rQd0 = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", { method: "POST", body: emptyQ }),
+      resolverEnv
+    );
+    assert.equal(rQd0.status, 400);
+
+    // 3. Blocked HTTPS (Type 65) and NXDOMAIN carry valid RFC 2308 Authority SOA (NSCOUNT=1, TTL=300s)
+    const httpsBlockRes = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("ads.doubleclick.net", QTYPE.HTTPS, 0x6565),
+      }),
+      resolverEnv
+    );
+    assert.equal(httpsBlockRes.status, 200);
+    assert.equal(httpsBlockRes.headers.get("X-QuickAD-Status"), "BLOCKED");
+    const httpsWire = new Uint8Array(await httpsBlockRes.arrayBuffer());
+    const httpsInspected = inspectDnsResponse(httpsWire);
+    assert.equal(httpsInspected.rcode, 0);
+    assert.equal(httpsInspected.answerCount, 0);
+    assert.equal(httpsInspected.authorityCount, 1);
+
+    const nxWire = buildBlockedResponse(
+      buildDnsQuery("ads.doubleclick.net", QTYPE.A, 0x7777),
+      parseDnsQuestion(buildDnsQuery("ads.doubleclick.net", QTYPE.A, 0x7777)),
+      "nxdomain",
+      300
+    );
+    const nxInspected = inspectDnsResponse(nxWire);
+    assert.equal(nxInspected.rcode, 3);
+    assert.equal(nxInspected.authorityCount, 1);
+  });
+
+  await test("v3.1 Cache Hygiene: binary wire TTL decrement, SWR clamp, 0x20 casing & global cacheEpoch flush", async () => {
+    // 1. Binary wire TTL decrement & SWR clamp preserve packet integrity
+    const q = buildDnsQuery("example.com", QTYPE.A, 0x2222);
+    const wire = buildMockAllowedAResponse(q, [93, 184, 216, 34], 180);
+    const decremented = rewriteCachedDnsPacket(wire, 0x3333, 50);
+    assert.equal(new DataView(decremented.buffer).getUint16(0, false), 0x3333);
+    assert.equal(inspectDnsResponse(decremented).minTtl, 130);
+
+    const clamped = rewriteCachedDnsPacket(wire, 0x4444, 50, { clampTtlSec: 15 });
+    const clampedView = new DataView(clamped.buffer);
+    // RR TTL lives 4 bytes after answer type/class (question end + 6)
+    const parsedQ = parseDnsQuestion(q);
+    assert.equal(clampedView.getUint32(parsedQ.questionEndOffset + 6, false), 15);
+
+    // 2. Fail-closed CSRF rejects missing Origin and rejects non-JSON Content-Type (415)
+    const loginRes = await adminHandler(
+      new Request("https://quickad-admin.local/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: adminEnv.ADMIN_TOKEN }),
+      }),
+      adminEnv
+    );
+    const cookiePair = (loginRes.headers.get("Set-Cookie") || "").split(";")[0];
+
+    const noOriginRes = await adminHandler(
+      new Request("https://quickad-admin.local/api/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookiePair },
+        body: JSON.stringify({ action: "flush_cache" }),
+      }),
+      adminEnv
+    );
+    assert.equal(noOriginRes.status, 403, "Missing Origin on cookie POST must fail closed (403)");
+
+    const textPlainRes = await adminHandler(
+      new Request("https://quickad-admin.local/api/control", {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain",
+          Cookie: cookiePair,
+          Origin: "https://quickad-admin.local",
+        },
+        body: JSON.stringify({ action: "flush_cache" }),
+      }),
+      adminEnv
+    );
+    assert.equal(textPlainRes.status, 415, "Non-JSON Content-Type on /api/control must return 415");
+
+    // 3. Valid flush_cache bumps global cacheEpoch in KV & clears L1 across isolates
+    const flushRes = await adminHandler(
+      new Request("https://quickad-admin.local/api/control", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookiePair,
+          Origin: "https://quickad-admin.local",
+        },
+        body: JSON.stringify({ action: "flush_cache" }),
+      }),
+      adminEnv
+    );
+    assert.equal(flushRes.status, 200);
+    const flushData = await flushRes.json();
+    assert.equal(flushData.flushed, true);
+    assert.ok(flushData.cacheEpoch >= 1);
+  });
+
+  await test("QADX v2 front-coded reversed exact index verifies 100% accurately and cuts footprint", async () => {
+    const sample = [
+      "ads.doubleclick.net",
+      "adservice.google.com",
+      "analytics.google.com",
+      "pagead2.googlesyndication.com",
+      "pixel.facebook.com",
+      "telemetry.microsoft.com",
+      "track.example.com",
+      "trk.example.com",
+    ];
+    const built = buildExactIndexBuffer(sample, 4);
+    assert.equal(built.version, 2);
+    const idx = createExactIndex(built.buffer);
+    assert.equal(idx.format, "QADX-v2");
+    for (const d of sample) {
+      assert.equal(idx.has(d), true, `Expected QADX-v2 to contain ${d}`);
+    }
+    assert.equal(idx.has("google.com"), false);
+    assert.equal(idx.has("apple.com"), false);
+    assert.equal(idx.has("example.com"), false);
+  });
+
+  await test("v3.2 Audit Fixes: SWR/Stale forceTtlSec=15s, BLOCKED-CNAME L1 cache, OPT strip, TC=1, SERVFAIL, Admin RateLimit+CSP", async () => {
+    // 1. SWR / Stale-on-Error returns exact 15s binary wire TTL (not 1s!)
+    const q = buildDnsQuery("stale-ttl-check.example", QTYPE.A, 0x9101);
+    const wire = buildMockAllowedAResponse(q, [93, 184, 216, 34], 60);
+    const swrPacket = rewriteCachedDnsPacket(wire, 0x9102, 500, { forceTtlSec: 15 });
+    const qParsed = parseDnsQuestion(q);
+    assert.equal(new DataView(swrPacket.buffer).getUint32(qParsed.questionEndOffset + 6, false), 15);
+
+    // 2. BLOCKED-CNAME is cached in L1 (second lookup makes 0 upstream calls!)
+    const callsBeforeCname = upstreamCalls;
+    const c1 = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("metrics.disguised-shop.example", QTYPE.A, 0x9201),
+      }),
+      resolverEnv
+    );
+    assert.equal(c1.headers.get("X-QuickAD-Status"), "BLOCKED-CNAME");
+    const callsAfterFirst = upstreamCalls;
+    const c2 = await resolver.handleRequest(
+      new Request("https://quickad.local/dns-query", {
+        method: "POST",
+        body: buildDnsQuery("metrics.disguised-shop.example", QTYPE.A, 0x9202),
+      }),
+      resolverEnv
+    );
+    assert.equal(c2.headers.get("X-QuickAD-Status"), "BLOCKED-CNAME");
+    assert.equal(c2.headers.get("X-QuickAD-Cache"), "HIT-L1-CNAME");
+    assert.equal(upstreamCalls, callsAfterFirst, "Cached BLOCKED-CNAME must not hit upstream again");
+    assert.ok(callsAfterFirst >= callsBeforeCname);
+
+    // 3. Cached OPT EDNS0 record stripped when replying to non-EDNS0 client (ARCOUNT=0)
+    const wireWithOpt = new Uint8Array(wire.length + 11);
+    wireWithOpt.set(wire, 0);
+    const wv = new DataView(wireWithOpt.buffer);
+    wv.setUint16(10, 1, false); // ARCOUNT = 1
+    wireWithOpt[wire.length] = 0x00;
+    wv.setUint16(wire.length + 1, QTYPE.OPT, false);
+    wv.setUint16(wire.length + 3, 1232, false);
+    const strippedForNonEdns = rewriteCachedDnsPacket(wireWithOpt, 0x9301, 0, { stripOptForNonEdns: true });
+    assert.equal(new DataView(strippedForNonEdns.buffer).getUint16(10, false), 0);
+    assert.equal(strippedForNonEdns.byteLength, wire.length);
+
+    // 4. UDP TC=1 truncation + SERVFAIL error response builder
+    const oversized = new Uint8Array(600);
+    oversized.set(wire, 0);
+    const truncated = truncateUdpResponse(oversized, 512);
+    assert.ok(truncated.byteLength <= 512);
+    assert.equal((new DataView(truncated.buffer).getUint16(2, false) & 0x0200) !== 0, true);
+    const servfail = buildDnsErrorResponse(q, 2);
+    assert.equal(new DataView(servfail.buffer).getUint16(2, false) & 0x0f, 2);
+
+    // 5. Admin security headers (CSP + HSTS) & brute-force rate limit (HTTP 429)
+    const hRes = await adminHandler(new Request("https://quickad-admin.local/health"), adminEnv);
+    assert.ok(hRes.headers.get("Content-Security-Policy"));
+    assert.ok(hRes.headers.get("Strict-Transport-Security"));
+
+    const attackerIp = "203.0.113.99";
+    let got429 = false;
+    for (let i = 0; i < 12; i++) {
+      const r = await adminHandler(
+        new Request("https://quickad-admin.local/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": attackerIp },
+          body: JSON.stringify({ token: `wrong-attempt-${i}-1234567890` }),
+        }),
+        adminEnv
+      );
+      if (r.status === 429) {
+        got429 = true;
+        break;
+      }
+    }
+    assert.equal(got429, true, "Admin /auth/login must return 429 after repeated failures");
+  });
+
+  console.log(`\n✅ All ${passed} QuickAD v3.2 tests passed!`);
 }
 
 runTests().catch((err) => {

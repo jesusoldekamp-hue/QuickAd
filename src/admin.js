@@ -32,7 +32,13 @@ const SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-store",
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_AUTH_FAILURES = 10;
 
 function jsonResponse(payload, status = 200, extraHeaders = {}) {
   return Response.json(payload, {
@@ -62,6 +68,46 @@ function htmlResponse(html, status = 200, extraHeaders = {}) {
 export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
   // Local fallback control state only used when KV is not bound (unit tests / local dev)
   let fallbackState = createDefaultControlState();
+  // Sliding-window auth failure rate limiter (per client IP, bounded to 1,024 entries)
+  const authFailures = new Map();
+
+  function getClientIp(request) {
+    return (
+      request.headers.get("CF-Connecting-IP") ||
+      request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+      "local"
+    );
+  }
+
+  function isRateLimited(ip, nowMs = Date.now()) {
+    const rec = authFailures.get(ip);
+    if (!rec) return { limited: false, retryAfterSec: 0 };
+    if (nowMs >= rec.resetAt) {
+      authFailures.delete(ip);
+      return { limited: false, retryAfterSec: 0 };
+    }
+    if (rec.count >= RATE_LIMIT_MAX_AUTH_FAILURES) {
+      return { limited: true, retryAfterSec: Math.max(1, Math.ceil((rec.resetAt - nowMs) / 1000)) };
+    }
+    return { limited: false, retryAfterSec: 0 };
+  }
+
+  function recordAuthFailure(ip, nowMs = Date.now()) {
+    if (authFailures.size >= 1024 && !authFailures.has(ip)) {
+      const oldest = authFailures.keys().next().value;
+      if (oldest !== undefined) authFailures.delete(oldest);
+    }
+    const rec = authFailures.get(ip);
+    if (!rec || nowMs >= rec.resetAt) {
+      authFailures.set(ip, { count: 1, resetAt: nowMs + RATE_LIMIT_WINDOW_MS });
+    } else {
+      rec.count += 1;
+    }
+  }
+
+  function clearAuthFailures(ip) {
+    authFailures.delete(ip);
+  }
 
   function getResolver(env) {
     return env?.RESOLVER || resolverBridge || null;
@@ -96,6 +142,16 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
       return jsonResponse({ error: "ADMIN_TOKEN is not configured on this Admin Worker" }, 503);
     }
 
+    const clientIp = getClientIp(request);
+    const rl = isRateLimited(clientIp);
+    if (rl.limited) {
+      return jsonResponse(
+        { error: "Demasiados intentos fallidos. Espera antes de reintentar." },
+        429,
+        { "Retry-After": String(rl.retryAfterSec) }
+      );
+    }
+
     let providedToken = "";
     const ct = request.headers.get("Content-Type") || "";
     if (ct.includes("application/json")) {
@@ -116,6 +172,7 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
 
     const valid = await verifySecretToken(providedToken, env.ADMIN_TOKEN.trim());
     if (!valid) {
+      recordAuthFailure(clientIp);
       if (ct.includes("application/json")) {
         return jsonResponse({ error: "Token inválido" }, 401);
       }
@@ -124,6 +181,7 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
         401
       );
     }
+    clearAuthFailures(clientIp);
 
     const signedCookie = await createSignedSessionToken(env.ADMIN_TOKEN.trim());
     const cookieHeader = buildSessionCookieHeader(signedCookie, isHttps);
@@ -160,10 +218,21 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
   }
 
   async function handleApiStats(request, env) {
+    const clientIp = getClientIp(request);
+    const rl = isRateLimited(clientIp);
+    if (rl.limited) {
+      return jsonResponse(
+        { error: "Rate limit exceeded" },
+        429,
+        { "Retry-After": String(rl.retryAfterSec) }
+      );
+    }
     const auth = await authenticateAdminRequest(request, env);
     if (!auth.ok) {
+      if (auth.status === 401) recordAuthFailure(clientIp);
       return jsonResponse({ error: auth.reason }, auth.status);
     }
+    clearAuthFailures(clientIp);
 
     const resolver = getResolver(env);
     let resolverStats = null;
@@ -189,10 +258,21 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
   }
 
   async function handleApiCheck(request, url, env) {
+    const clientIp = getClientIp(request);
+    const rl = isRateLimited(clientIp);
+    if (rl.limited) {
+      return jsonResponse(
+        { error: "Rate limit exceeded" },
+        429,
+        { "Retry-After": String(rl.retryAfterSec) }
+      );
+    }
     const auth = await authenticateAdminRequest(request, env);
     if (!auth.ok) {
+      if (auth.status === 401) recordAuthFailure(clientIp);
       return jsonResponse({ error: auth.reason }, auth.status);
     }
+    clearAuthFailures(clientIp);
 
     const domain = url.searchParams.get("domain") || "";
     const liveCname = url.searchParams.get("live") === "true";
@@ -221,9 +301,24 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
       return jsonResponse({ error: "Method Not Allowed" }, 405);
     }
 
+    const clientIp = getClientIp(request);
+    const rl = isRateLimited(clientIp);
+    if (rl.limited) {
+      return jsonResponse({ error: "Rate limit exceeded" }, 429, {
+        "Retry-After": String(rl.retryAfterSec),
+      });
+    }
+
     const auth = await authenticateAdminRequest(request, env, { requireCsrfCheck: true });
     if (!auth.ok) {
+      if (auth.status === 401) recordAuthFailure(clientIp);
       return jsonResponse({ error: auth.reason }, auth.status);
+    }
+    clearAuthFailures(clientIp);
+
+    const contentType = (request.headers.get("Content-Type") || "").toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      return jsonResponse({ error: "Content-Type must be application/json" }, 415);
     }
 
     let body;
@@ -240,6 +335,8 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
     }
 
     if (result.flushCache) {
+      // Persist bumped `cacheEpoch` globally in KV so ALL isolates invalidate L1 + L2!
+      await saveControlState(env, result.state);
       const resolver = getResolver(env);
       let flushInfo = { clearedEntries: 0 };
       if (resolver && typeof resolver.flushCache === "function") {
@@ -248,10 +345,11 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
       return jsonResponse({
         ok: true,
         flushed: true,
+        cacheEpoch: result.state.cacheEpoch,
         ...flushInfo,
-        paused: Date.now() < current.pausedUntilMs,
-        pauseRemainingSec: Math.max(0, Math.ceil((current.pausedUntilMs - Date.now()) / 1000)),
-        dynamicAllowlist: [...current.dynamicAllowlist],
+        paused: Date.now() < result.state.pausedUntilMs,
+        pauseRemainingSec: Math.max(0, Math.ceil((result.state.pausedUntilMs - Date.now()) / 1000)),
+        dynamicAllowlist: [...result.state.dynamicAllowlist],
       });
     }
 
@@ -279,7 +377,7 @@ export function createQuickADAdminHandler({ meta, resolverBridge = null }) {
       return jsonResponse({
         ok: true,
         service: "QuickAD-Admin",
-        version: "3.0.0",
+        version: "3.2.0",
         authConfigured: isAdminAuthConfigured(env),
         historyLogging: false,
         colo: request.cf?.colo || "LOCAL",

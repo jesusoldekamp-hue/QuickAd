@@ -49,13 +49,6 @@ export function generateAppleMobileConfig(origin) {
         <string>HTTPS</string>
         <key>ServerURL</key>
         <string>${escapeXml(dohUrl)}</string>
-        <key>ServerAddresses</key>
-        <array>
-          <string>1.1.1.1</string>
-          <string>1.0.0.1</string>
-          <string>2606:4700:4700::1111</string>
-          <string>2606:4700:4700::1001</string>
-        </array>
       </dict>
       <key>OnDemandRules</key>
       <array>
@@ -70,8 +63,15 @@ export function generateAppleMobileConfig(origin) {
               <key>Domains</key>
               <array>
                 <string>captive.apple.com</string>
+                <string>netcts.cdn-apple.com</string>
                 <string>connectivitycheck.gstatic.com</string>
                 <string>msftconnecttest.com</string>
+                <string>www.msftncsi.com</string>
+                <string>detectportal.firefox.com</string>
+                <string>3gppnetwork.org</string>
+                <string>pub.3gppnetwork.org</string>
+                <string>mask.icloud.com</string>
+                <string>mask-h2.icloud.com</string>
                 <string>local</string>
                 <string>lan</string>
                 <string>home.arpa</string>
@@ -125,7 +125,7 @@ export function generateAppleMobileConfig(origin) {
     </dict>
   </array>
   <key>PayloadDescription</key>
-  <string>Installs QuickAD encrypted DNS-over-HTTPS across Wi-Fi and Cellular on macOS, iOS, and iPadOS. Zero battery impact, sub-15ms Edge latency.</string>
+  <string>Installs QuickAD encrypted DNS-over-HTTPS across Wi-Fi and Cellular on macOS, iOS, and iPadOS. Excludes captive portals, local LAN zones, VoWiFi, and iCloud Private Relay.</string>
   <key>PayloadDisplayName</key>
   <string>QuickAD — Edge Ad-Blocker (${escapeXml(host)})</string>
   <key>PayloadIdentifier</key>
